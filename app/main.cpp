@@ -23,6 +23,7 @@
 #include <QStyle>
 #include <QSyntaxHighlighter>
 #include <QTabBar>
+#include <QScrollBar>
 #include <QToolBar>
 #include <QInputDialog>
 #include <QVariantMap>
@@ -73,6 +74,7 @@
 #include <iconv.h>
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <cerrno>
 #include <limits>
@@ -301,6 +303,11 @@ public:
                 gutter_.update(0, rect.y(), gutter_.width(), rect.height());
             if (rect.contains(viewport()->rect()))
                 ResizeGutter();
+        });
+        connect(horizontalScrollBar(), &QScrollBar::valueChanged, this, [this] { ruler_.update(); });
+        connect(this, &QPlainTextEdit::cursorPositionChanged, this, [this] {
+            ruler_.update();
+            viewport()->update();
         });
         ResizeGutter();
         connect(document(), &QTextDocument::contentsChange, this,
@@ -1176,10 +1183,51 @@ private:
     {
         const auto metrics = fontMetrics();
         const int width = lineNumbers_ ? 15 + metrics.horizontalAdvance(QString::number(blockCount())) : 0;
-        if (viewportMargins().left() != width)
-            setViewportMargins(width, 0, 0, 0);
+        const int height = fontMetrics().height() + 4;
+        if (viewportMargins().left() != width || viewportMargins().top() != height)
+            setViewportMargins(width, height, 0, 0);
         const auto area = contentsRect();
-        gutter_.setGeometry(area.left(), area.top(), width, area.height());
+        gutter_.setGeometry(area.left(), viewport()->geometry().top(), width, viewport()->height());
+        ruler_.setGeometry(area.left(), area.top(), area.width(), height);
+        ruler_.update();
+    }
+
+    void PaintRuler(const QRect& rect)
+    {
+        QPainter painter(&ruler_);
+        painter.fillRect(rect, palette().alternateBase());
+        painter.setPen(palette().color(QPalette::Mid));
+        const auto cell = QFontMetricsF(font()).horizontalAdvance(u' ');
+        if (cell <= 0)
+            return;
+        const auto origin = viewport()->geometry().left() + contentOffset().x() + document()->documentMargin();
+        const int bottom = ruler_.height() - 1;
+        painter.drawLine(0, bottom, ruler_.width(), bottom);
+        const int first = std::max(0, static_cast<int>(std::floor(-origin / cell)));
+        const int last = first + static_cast<int>(ruler_.width() / cell) + 2;
+        painter.setFont(font());
+        for (int column = first; column <= last; ++column) {
+            const int x = qRound(origin + column * cell);
+            if (x < viewport()->geometry().left())
+                continue;
+            const int tick = column % 10 == 0 ? bottom : column % 5 == 0 ? 7 : 3;
+            painter.drawLine(x, bottom, x, bottom - tick);
+            if (column % 10 == 0)
+                painter.drawText(x + 2, fontMetrics().ascent(), QString::number(column / 10));
+        }
+        painter.setPen(palette().color(QPalette::Highlight));
+        const auto caret = cursorRect();
+        const int x = viewport()->geometry().left() + caret.x();
+        painter.drawLine(x, 0, x, bottom);
+    }
+
+    void paintEvent(QPaintEvent* event) override
+    {
+        QPlainTextEdit::paintEvent(event);
+        QPainter painter(viewport());
+        painter.setPen(palette().color(QPalette::Highlight));
+        const auto caret = cursorRect();
+        painter.drawLine(0, caret.bottom(), viewport()->width(), caret.bottom());
     }
 
     void PaintGutter(const QRect& rect)
@@ -1219,6 +1267,7 @@ private:
         document()->setModified(Modified());
     }
 
+    LineNumberArea ruler_{this, [this](const QRect& rect) { PaintRuler(rect); }};
     LineNumberArea gutter_{this, [this](const QRect& rect) { PaintGutter(rect); }};
     sakura::Document model_;
     std::function<bool(int)> grepNavigation_;
@@ -2445,7 +2494,8 @@ private:
         bar->setObjectName(QStringLiteral("editorToolBar"));
         bar->setMovable(false);
         bar->setFloatable(false);
-        bar->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        bar->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        bar->setIconSize(QSize(16, 16));
         addToolBar(Qt::TopToolBarArea, bar);
         for (const auto id : {"new", "open", "save", "", "cut", "copy", "paste", "",
                               "undo", "redo", "", "find", "replace", "grep"}) {
@@ -2456,8 +2506,18 @@ private:
             const auto action = std::find_if(commands_.cbegin(), commands_.cend(), [id](const Command& command) {
                 return command.id == QString::fromLatin1(id);
             });
-            if (action != commands_.cend())
+            if (action != commands_.cend()) {
+                static const QHash<QString, QStyle::StandardPixmap> icons{
+                    {"new", QStyle::SP_FileIcon}, {"open", QStyle::SP_DirOpenIcon},
+                    {"save", QStyle::SP_DialogSaveButton}, {"cut", QStyle::SP_TrashIcon},
+                    {"copy", QStyle::SP_FileDialogDetailedView}, {"paste", QStyle::SP_DialogApplyButton},
+                    {"undo", QStyle::SP_ArrowBack}, {"redo", QStyle::SP_ArrowForward},
+                    {"find", QStyle::SP_FileDialogContentsView}, {"replace", QStyle::SP_BrowserReload},
+                    {"grep", QStyle::SP_DirIcon}
+                };
+                action->action->setIcon(style()->standardIcon(icons.value(QString::fromLatin1(id), QStyle::SP_FileIcon)));
                 bar->addAction(action->action);
+            }
         }
         searchBox_ = new QLineEdit(bar);
         searchBox_->setClearButtonEnabled(true);
