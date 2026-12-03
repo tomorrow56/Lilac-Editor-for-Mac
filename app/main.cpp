@@ -1,0 +1,2484 @@
+#include "document.hpp"
+#include <QtGlobal>
+
+#ifdef Q_OS_MAC
+#include "mac_function_keys.hpp"
+#include "mac_writing_tools.hpp"
+#endif
+
+#include <QApplication>
+#include <QAction>
+#include <QClipboard>
+#include <QHeaderView>
+#include <QListWidget>
+#include <QTableWidget>
+#include <QDialogButtonBox>
+#include <QFontDatabase>
+#include <QRegularExpression>
+#include <QSettings>
+#include <QStatusBar>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QStyle>
+#include <QSyntaxHighlighter>
+#include <QTabBar>
+#include <QVariantMap>
+#include <QTextLayout>
+#include <QCloseEvent>
+#include <QColorDialog>
+#include <QContextMenuEvent>
+#include <QMenu>
+#include <QElapsedTimer>
+#include <QCheckBox>
+#include <QDialog>
+#include <QDirIterator>
+#include <QInputDialog>
+#include <QProgressDialog>
+#include <QVBoxLayout>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QSaveFile>
+#include <QStringDecoder>
+#include <QTemporaryDir>
+#include <QKeySequence>
+#include <QInputMethodEvent>
+#include <QMainWindow>
+#include <QActionGroup>
+#include <QKeyEvent>
+#include <QKeySequenceEdit>
+#include <QComboBox>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPaintEvent>
+#include <QResizeEvent>
+#include <QTextBlock>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QScopedValueRollback>
+#include <QTabWidget>
+#include <QTextCursor>
+#include <QTextDocument>
+#include <QTimer>
+
+#include <iconv.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <limits>
+#include <optional>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <utility>
+
+namespace {
+enum class Encoding { Utf8, Cp932 };
+
+std::optional<QByteArray> Transcode(QByteArrayView input, const char* from, const char* to)
+{
+    if (input.size() > (std::numeric_limits<qsizetype>::max() - 4) / 4)
+        return std::nullopt;
+    QByteArray output(input.size() * 4 + 4, Qt::Uninitialized);
+    const auto converter = iconv_open(to, from);
+    if (converter == reinterpret_cast<iconv_t>(-1))
+        return std::nullopt;
+    auto* source = const_cast<char*>(input.data());
+    std::size_t remaining = input.size();
+    auto* target = output.data();
+    std::size_t available = output.size();
+    const auto result = iconv(converter, &source, &remaining, &target, &available);
+    iconv_close(converter);
+    if (result != 0 || remaining)
+        return std::nullopt;
+    output.resize(output.size() - available);
+    return output;
+}
+
+std::optional<QString> ReadGrepText(const QString& path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return std::nullopt;
+    const auto bytes = file.readAll();
+    if (file.error() != QFileDevice::NoError || bytes.contains('\0'))
+        return std::nullopt;
+    QStringDecoder decoder(QStringDecoder::Utf8, QStringDecoder::Flag::Stateless);
+    QString text = decoder(bytes);
+    if (!decoder.hasError())
+        return text;
+    if (bytes.startsWith("\xef\xbb\xbf"))
+        return std::nullopt;
+    const auto utf8 = Transcode(bytes, "CP932", "UTF-8");
+    if (!utf8)
+        return std::nullopt;
+    return QString::fromUtf8(*utf8);
+}
+
+QString GrepLines(QStringView text, const QString& path, const QString& term)
+{
+    QString results;
+    qsizetype start = 0;
+    qsizetype lineNumber = 1;
+    while (start < text.size()) {
+        auto end = start;
+        while (end < text.size() && text[end] != u'\r' && text[end] != u'\n')
+            ++end;
+        const auto line = text.sliced(start, end - start);
+        if (line.contains(term, Qt::CaseSensitive)) {
+            results += path + QLatin1Char(':') + QString::number(lineNumber) + QStringLiteral(": ");
+            results += line;
+            results += QLatin1Char('\n');
+        }
+        start = end + 1;
+        if (start < text.size() && text[end] == u'\r' && text[start] == u'\n')
+            ++start;
+        ++lineNumber;
+    }
+    return results;
+}
+
+class LineNumberArea : public QWidget {
+public:
+    LineNumberArea(QWidget* editor, std::function<void(const QRect&)> paint)
+        : QWidget(editor), paint_(std::move(paint)) {}
+
+protected:
+    void paintEvent(QPaintEvent* event) override { paint_(event->rect()); }
+
+private:
+    std::function<void(const QRect&)> paint_;
+};
+
+struct Rectangle {
+    int firstLine;
+    int lastLine;
+    int left;
+    int right;
+};
+
+enum SyntaxToken { Keyword, Number, String, Comment, TokenCount };
+using SyntaxColors = std::array<QColor, TokenCount>;
+constexpr std::array<const char*, TokenCount> syntaxColorKeys{
+    "syntax/keyword", "syntax/number", "syntax/string", "syntax/comment"
+};
+
+QColor DefaultSyntaxColor(int token)
+{
+    static const SyntaxColors light{QColor("#274d8c"), QColor("#754290"), QColor("#9a392d"), QColor("#436e43")};
+    static const SyntaxColors dark{QColor("#aeccff"), QColor("#d7aafa"), QColor("#f1b990"), QColor("#8fbd8c")};
+    return (QApplication::palette().color(QPalette::Base).lightness() < 128 ? dark : light).at(token);
+}
+
+class SourceHighlighter : public QSyntaxHighlighter {
+public:
+    SourceHighlighter(QTextDocument* parent, const SyntaxColors& colors)
+        : QSyntaxHighlighter(parent), colors_(colors) {}
+
+    void SetColors(const SyntaxColors& colors)
+    {
+        colors_ = colors;
+        rehighlight();
+    }
+
+protected:
+    void highlightBlock(const QString& text) override
+    {
+        static const QRegularExpression tokens(
+            QStringLiteral(R"rx(//.*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:[0-9]+|auto|bool|break|case|char|class|const|constexpr|continue|else|enum|false|for|if|int|namespace|nullptr|private|public|return|static|struct|switch|template|true|using|void|while)\b)rx"));
+        auto matches = tokens.globalMatch(text);
+        while (matches.hasNext()) {
+            const auto match = matches.next();
+            const auto token = match.capturedView();
+            int kind = Keyword;
+            if (token.startsWith(u'/'))
+                kind = Comment;
+            else if (token.startsWith(u'"') || token.startsWith(u'\''))
+                kind = String;
+            else if (!token.isEmpty() && token.front().isDigit())
+                kind = Number;
+            const auto& color = colors_.at(kind);
+            setFormat(match.capturedStart(), match.capturedLength(),
+                      color.isValid() ? color : DefaultSyntaxColor(kind));
+        }
+    }
+
+private:
+    SyntaxColors colors_;
+};
+
+class Editor : public QPlainTextEdit {
+public:
+    Editor()
+    {
+        setUndoRedoEnabled(false);
+        setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        setTabStopDistance(QFontMetricsF(font()).horizontalAdvance(u' ') * 4);
+        setLineWrapMode(QPlainTextEdit::NoWrap);
+        connect(this, &QPlainTextEdit::blockCountChanged, this, [this] { ResizeGutter(); });
+        connect(this, &QPlainTextEdit::updateRequest, this, [this](const QRect& rect, int dy) {
+            if (dy)
+                gutter_.scroll(0, dy);
+            else
+                gutter_.update(0, rect.y(), gutter_.width(), rect.height());
+            if (rect.contains(viewport()->rect()))
+                ResizeGutter();
+        });
+        ResizeGutter();
+        connect(document(), &QTextDocument::contentsChange, this,
+                [this](int offset, int removed, int added) {
+            if (restoring_)
+                return;
+            const int before = static_cast<int>(model_.Text().size());
+            const int after = document()->characterCount() - 1;
+            offset = std::clamp(offset, 0, std::min(before, after));
+            removed = std::min(removed, before - offset);
+            added = std::min(added, after - offset);
+
+            QTextCursor range(document());
+            range.setPosition(offset);
+            range.setPosition(offset + added, QTextCursor::KeepAnchor);
+            const auto inserted = range.selectedText()
+                .replace(QChar::ParagraphSeparator, QLatin1Char('\n')).toStdU16String();
+            try {
+                model_.Replace(offset, removed, inserted);
+            } catch (const std::exception&) {
+                RestoreModel();
+                return;
+            }
+            document()->setModified(Modified());
+        });
+    }
+
+    void UndoEdit()
+    {
+        ClearMouseRectangle();
+        if (model_.Undo())
+            RestoreModel();
+    }
+
+    void RedoEdit()
+    {
+        ClearMouseRectangle();
+        if (model_.Redo())
+            RestoreModel();
+    }
+
+    void SetEditorMetrics(int pointSize, int tabColumns)
+    {
+        auto editorFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        editorFont.setPointSize(pointSize);
+        setFont(editorFont);
+        setTabStopDistance(QFontMetricsF(editorFont).horizontalAdvance(u' ') * tabColumns);
+        ResizeGutter();
+        gutter_.update();
+    }
+
+    void SetWrap(bool enabled)
+    {
+        setWordWrapMode(QTextOption::WrapAnywhere);
+        setLineWrapMode(enabled ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
+        gutter_.update();
+    }
+
+    bool IsWrapped() const { return lineWrapMode() == QPlainTextEdit::WidgetWidth; }
+
+    void SetRectangleMode(bool enabled)
+    {
+        rectangleMode_ = enabled;
+        if (!enabled)
+            ClearMouseRectangle();
+        viewport()->setCursor(enabled ? Qt::CrossCursor : Qt::IBeamCursor);
+    }
+
+    bool RectangleMode() const { return rectangleMode_; }
+
+    std::optional<Rectangle> DragRectangle() const { return mouseRectangle_; }
+
+    void copy()
+    {
+        if (mouseRectangle_)
+            QApplication::clipboard()->setText(SelectRectangle(*mouseRectangle_));
+        else
+            QPlainTextEdit::copy();
+    }
+
+    void cut()
+    {
+        if (!mouseRectangle_) {
+            QPlainTextEdit::cut();
+            return;
+        }
+        copy();
+        ReplaceMouseRectangle({QString()});
+    }
+
+    void paste()
+    {
+        if (!mouseRectangle_) {
+            QPlainTextEdit::paste();
+            return;
+        }
+        auto text = QApplication::clipboard()->text();
+        text.replace(QStringLiteral("\r\n"), QStringLiteral("\n")).replace(u'\r', u'\n');
+        if (!text.isEmpty())
+            ReplaceMouseRectangle(text.split(u'\n'), true);
+    }
+
+    void SetLineNumbers(bool visible)
+    {
+        lineNumbers_ = visible;
+        gutter_.setVisible(visible);
+        ResizeGutter();
+    }
+
+    bool HasLineNumbers() const { return viewportMargins().left() > 0; }
+
+    void SetHighlight(bool enabled)
+    {
+        if (enabled && !highlighter_)
+            highlighter_ = std::make_unique<SourceHighlighter>(document(), syntaxColors_);
+        else if (!enabled)
+            highlighter_.reset();
+    }
+
+    void SetSyntaxColors(const SyntaxColors& colors)
+    {
+        syntaxColors_ = colors;
+        if (highlighter_)
+            highlighter_->SetColors(colors);
+    }
+
+    int LineCount() const { return blockCount(); }
+    int CurrentLine() const { return textCursor().blockNumber() + 1; }
+
+    QString SelectRectangle(const Rectangle& rectangle)
+    {
+        QList<QTextEdit::ExtraSelection> selections;
+        QStringList rows;
+        for (auto block = document()->findBlockByNumber(rectangle.firstLine - 1);
+             block.isValid() && block.blockNumber() < rectangle.lastLine; block = block.next()) {
+            const auto row = block.text();
+            const auto bounds = ColumnBounds(row, rectangle);
+            rows.append(row.mid(bounds.start, bounds.end - bounds.start));
+            QTextEdit::ExtraSelection selection;
+            selection.cursor = QTextCursor(block);
+            selection.cursor.setPosition(block.position() + bounds.start);
+            selection.cursor.setPosition(block.position() + bounds.end, QTextCursor::KeepAnchor);
+            selection.format.setBackground(palette().highlight());
+            selection.format.setForeground(palette().highlightedText());
+            selections.append(selection);
+        }
+        setExtraSelections(selections);
+        return rows.join(u'\n');
+    }
+
+    bool EditRectangle(const Rectangle& rectangle, const QStringList& replacements, bool fitPaste = false)
+    {
+        const int selectedRows = rectangle.lastLine - rectangle.firstLine + 1;
+        if (replacements.isEmpty() || (!fitPaste && replacements.size() != 1 && replacements.size() != selectedRows))
+            return false;
+        const qsizetype rows = fitPaste && replacements.size() > 1 ? replacements.size() : selectedRows;
+        auto block = document()->findBlockByNumber(rectangle.firstLine - 1);
+        if (!block.isValid())
+            return false;
+        const auto start = block.position();
+        int end = start;
+        QString updated;
+        for (qsizetype i = 0; i < rows; ++i) {
+            const auto row = block.isValid() ? block.text() : QString();
+            auto columns = rectangle;
+            if (i >= selectedRows)
+                columns.right = columns.left;
+            const auto bounds = ColumnBounds(row, columns);
+            const auto& replacement = replacements[replacements.size() == 1 ? 0 : i];
+            if (i)
+                updated += u'\n';
+            updated += QStringView(row).first(bounds.start);
+            if (!replacement.isEmpty() && bounds.padding)
+                updated += QString(bounds.padding, u' ');
+            updated += replacement;
+            updated += QStringView(row).sliced(bounds.end);
+            if (block.isValid()) {
+                end = block.position() + row.size();
+                block = block.next();
+            }
+        }
+        setExtraSelections({});
+        QTextCursor range(document());
+        range.setPosition(start);
+        range.setPosition(end, QTextCursor::KeepAnchor);
+        if (range.selectedText().replace(QChar::ParagraphSeparator, u'\n') != updated)
+            range.insertText(updated);
+        setTextCursor(range);
+        return true;
+    }
+
+    bool Find(const QString& term, bool backwards, Qt::CaseSensitivity sensitivity)
+    {
+        if (term.isEmpty())
+            return false;
+        QTextDocument::FindFlags flags;
+        if (backwards)
+            flags |= QTextDocument::FindBackward;
+        if (sensitivity == Qt::CaseSensitive)
+            flags |= QTextDocument::FindCaseSensitively;
+        auto match = document()->find(term, textCursor(), flags);
+        if (match.isNull())
+            match = document()->find(term, backwards ? document()->characterCount() - 1 : 0, flags);
+        if (match.isNull())
+            return false;
+        setTextCursor(match);
+        return true;
+    }
+
+    bool ReplaceMatch(const QString& term, const QString& replacement, Qt::CaseSensitivity sensitivity)
+    {
+        if (term.isEmpty())
+            return false;
+        auto cursor = textCursor();
+        if (!cursor.hasSelection() || cursor.selectedText().compare(term, sensitivity) != 0) {
+            if (!Find(term, false, sensitivity))
+                return false;
+            cursor = textCursor();
+        }
+        cursor.insertText(replacement);
+        setTextCursor(cursor);
+        return true;
+    }
+
+    qsizetype ReplaceAll(const QString& term, const QString& replacement, Qt::CaseSensitivity sensitivity)
+    {
+        if (term.isEmpty())
+            return 0;
+        const auto view = model_.Text();
+        const QString text = QString::fromUtf16(view.data(), static_cast<qsizetype>(view.size()));
+        const auto first = text.indexOf(term, 0, sensitivity);
+        if (first < 0)
+            return 0;
+
+        QString updated;
+        qsizetype count = 0;
+        qsizetype end = first;
+        for (auto hit = first; hit >= 0; hit = text.indexOf(term, end, sensitivity)) {
+            updated += QStringView(text).sliced(end, hit - end);
+            updated += replacement;
+            end = hit + term.size();
+            ++count;
+        }
+        QTextCursor range(document());
+        range.setPosition(static_cast<int>(first));
+        range.setPosition(static_cast<int>(end), QTextCursor::KeepAnchor);
+        range.insertText(updated);
+        setTextCursor(range);
+        return count;
+    }
+
+    bool Modified() const { return model_.Modified() || encoding_ != savedEncoding_; }
+    const QString& Path() const { return path_; }
+    Encoding FileEncoding() const { return encoding_; }
+    Encoding DiskEncoding() const { return savedEncoding_; }
+
+    bool ChangeEncoding(Encoding encoding, QString& error)
+    {
+        if (encoding != encoding_) {
+            if (encoding == Encoding::Cp932 && !Serialize(encoding, error))
+                return false;
+            encoding_ = encoding;
+            document()->setModified(Modified());
+        }
+        return true;
+    }
+
+    bool Load(const QString& path, QString& error, Encoding encoding = Encoding::Utf8)
+    {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) {
+            error = file.errorString();
+            return false;
+        }
+        auto bytes = file.readAll();
+        if (file.error() != QFileDevice::NoError) {
+            error = file.errorString();
+            return false;
+        }
+        const bool bom = encoding == Encoding::Utf8 && bytes.startsWith("\xef\xbb\xbf");
+        QByteArray converted;
+        auto input = QByteArrayView(bytes).sliced(bom ? 3 : 0);
+        if (encoding == Encoding::Cp932) {
+            auto utf8 = Transcode(input, "CP932", "UTF-8");
+            if (!utf8) {
+                error = tr("This file contains an invalid CP932 byte sequence.");
+                return false;
+            }
+            converted = std::move(*utf8);
+            input = converted;
+        }
+        QStringDecoder decoder(QStringDecoder::Utf8,
+                               QStringDecoder::Flag::Stateless | QStringDecoder::Flag::ConvertInitialBom);
+        QString text = decoder(input);
+        if (decoder.hasError() || text.contains(QChar::Null) ||
+            text.contains(QChar::LineSeparator) || text.contains(QChar::ParagraphSeparator)) {
+            error = tr("The file contains invalid or unsupported text.");
+            return false;
+        }
+
+        QByteArrayView ending;
+        for (qsizetype i = 0; i < text.size(); ++i) {
+            QByteArrayView current;
+            if (text[i] == u'\r') {
+                if (i + 1 < text.size() && text[i + 1] == u'\n') {
+                    current = "\r\n";
+                    ++i;
+                } else {
+                    current = "\r";
+                }
+            } else if (text[i] == u'\n') {
+                current = "\n";
+            } else {
+                continue;
+            }
+            if (!ending.isEmpty() && ending != current) {
+                error = tr("This file uses mixed line endings.");
+                return false;
+            }
+            ending = current;
+        }
+        if (ending == "\r\n")
+            text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+        else if (ending == "\r")
+            text.replace(u'\r', u'\n');
+
+        ClearMouseRectangle();
+        model_ = sakura::Document(text.toStdU16String());
+        path_ = path;
+        savedBytes_ = std::move(bytes);
+        bom_ = bom;
+        encoding_ = savedEncoding_ = encoding;
+        ending_ = ending.isEmpty() ? QByteArray("\n") : ending.toByteArray();
+        RestoreModel();
+        moveCursor(QTextCursor::Start);
+        return true;
+    }
+
+    bool Save(const QString& path, QString& error, std::optional<Encoding> requested = {})
+    {
+        const QFileInfo destination(path);
+        if (!path_.isEmpty() &&
+            (path == path_ || (destination.exists() && destination == QFileInfo(path_)))) {
+            QFile previous(path);
+            if (!previous.open(QIODevice::ReadOnly) || previous.readAll() != savedBytes_ ||
+                previous.error() != QFileDevice::NoError) {
+                error = tr("The file changed or became unreadable. Use Save As to keep your edits.");
+                return false;
+            }
+        }
+
+        const auto encoding = requested.value_or(encoding_);
+        const auto bytes = !model_.Modified() && !path_.isEmpty() && encoding == savedEncoding_
+            ? std::optional<QByteArray>(savedBytes_) : Serialize(encoding, error);
+        if (!bytes)
+            return false;
+
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write(*bytes) != bytes->size() || !file.commit()) {
+            error = file.errorString();
+            return false;
+        }
+        path_ = path;
+        savedBytes_ = *bytes;
+        encoding_ = savedEncoding_ = encoding;
+        bom_ = encoding == Encoding::Utf8 && bom_;
+        model_.MarkSaved();
+        document()->setModified(false);
+        return true;
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        if (event->button() == Qt::RightButton && mouseRectangle_) {
+            event->accept();
+            return;
+        }
+        if (event->button() == Qt::LeftButton)
+            ClearMouseRectangle();
+        if (event->button() == Qt::LeftButton &&
+            (rectangleMode_ || event->modifiers().testFlag(Qt::AltModifier))) {
+            setFocus();
+            dragAnchor_ = RectanglePosition(event->position());
+            setTextCursor(cursorForPosition(event->position().toPoint()));
+            UpdateMouseRectangle(event->position());
+            event->accept();
+            return;
+        }
+        QPlainTextEdit::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        if (dragAnchor_) {
+            UpdateMouseRectangle(event->position());
+            event->accept();
+            return;
+        }
+        QPlainTextEdit::mouseMoveEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        if (dragAnchor_ && event->button() == Qt::LeftButton) {
+            if (RectanglePosition(event->position()) == *dragAnchor_)
+                ClearMouseRectangle();
+            else {
+                UpdateMouseRectangle(event->position());
+                dragAnchor_.reset();
+            }
+            event->accept();
+            return;
+        }
+        QPlainTextEdit::mouseReleaseEvent(event);
+    }
+
+    void contextMenuEvent(QContextMenuEvent* event) override
+    {
+        const QSettings settings("SakuraEditorCross", "SakuraEditorCross");
+        const bool japanese = settings.value("view/language", "ja") == QStringLiteral("ja");
+        const auto label = [japanese](const char* en, const char* ja) {
+            return QString::fromUtf8(japanese ? ja : en);
+        };
+        const bool rectangular = mouseRectangle_.has_value();
+        const bool selected = rectangular || textCursor().hasSelection();
+
+        QMenu menu(this);
+        auto* cutAction = menu.addAction(label("Cut", "切り取り"));
+        auto* copyAction = menu.addAction(label("Copy", "コピー"));
+        auto* pasteAction = menu.addAction(label("Paste", "貼り付け"));
+        auto* deleteAction = menu.addAction(label("Delete", "削除"));
+        cutAction->setEnabled(selected);
+        copyAction->setEnabled(selected);
+        pasteAction->setEnabled(canPaste());
+        deleteAction->setEnabled(selected);
+        QAction* selectAllAction = nullptr;
+        if (!rectangular) {
+            menu.addSeparator();
+            selectAllAction = menu.addAction(label("Select All", "すべて選択"));
+        }
+        event->accept();
+        const auto* chosen = menu.exec(event->globalPos());
+        if (!chosen)
+            return;
+        if (chosen == cutAction)
+            cut();
+        else if (chosen == copyAction)
+            copy();
+        else if (chosen == pasteAction)
+            paste();
+        else if (chosen == deleteAction) {
+            if (mouseRectangle_)
+                ReplaceMouseRectangle({QString()});
+            else
+                textCursor().removeSelectedText();
+        } else if (chosen == selectAllAction) {
+            selectAll();
+        }
+    }
+
+    void keyPressEvent(QKeyEvent* event) override
+    {
+        if (mouseRectangle_) {
+            switch (event->key()) {
+            case Qt::Key_Control:
+            case Qt::Key_Meta:
+            case Qt::Key_Shift:
+            case Qt::Key_Alt:
+            case Qt::Key_AltGr:
+                event->accept();
+                return;
+            default:
+                break;
+            }
+            if (event->matches(QKeySequence::Copy)) {
+                copy();
+                return;
+            }
+            if (event->matches(QKeySequence::Cut)) {
+                cut();
+                return;
+            }
+            if (event->matches(QKeySequence::Paste)) {
+                paste();
+                return;
+            }
+            if (event->key() == Qt::Key_Backspace || event->key() == Qt::Key_Delete) {
+                ReplaceMouseRectangle({QString()});
+                return;
+            }
+            if (!event->text().isEmpty() && event->text().front().isPrint() &&
+                !(event->modifiers() & (Qt::ControlModifier | Qt::MetaModifier))) {
+                ReplaceMouseRectangle({event->text()});
+                return;
+            }
+            ClearMouseRectangle();
+            if (event->key() == Qt::Key_Escape)
+                return;
+        }
+        QPlainTextEdit::keyPressEvent(event);
+    }
+
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QPlainTextEdit::resizeEvent(event);
+        ResizeGutter();
+    }
+
+private:
+    std::optional<QByteArray> Serialize(Encoding encoding, QString& error) const
+    {
+        const auto text = model_.Text();
+        const auto value = QString::fromUtf16(text.data(), static_cast<qsizetype>(text.size()));
+        if (value.contains(QChar::Null) || value.contains(QChar::LineSeparator) ||
+            value.contains(QChar::ParagraphSeparator)) {
+            error = tr("Remove NUL or Unicode paragraph/line separators before saving.");
+            return std::nullopt;
+        }
+        auto bytes = value.toUtf8();
+        if (ending_ != "\n")
+            bytes.replace("\n", ending_);
+        const bool bom = encoding == Encoding::Utf8 && bom_;
+        if (encoding == Encoding::Cp932) {
+            auto encoded = Transcode(bytes, "UTF-8", "CP932");
+            if (!encoded || Transcode(*encoded, "CP932", "UTF-8") != bytes) {
+                error = tr("Some characters cannot be saved losslessly as CP932. Choose UTF-8 to keep all characters.");
+                return std::nullopt;
+            }
+            bytes = std::move(*encoded);
+        } else if (bom) {
+            bytes.prepend("\xef\xbb\xbf");
+        }
+        return bytes;
+
+    }
+
+    void ClearMouseRectangle()
+    {
+        if (mouseRectangle_)
+            setExtraSelections({});
+        dragAnchor_.reset();
+        mouseRectangle_.reset();
+    }
+
+    bool ReplaceMouseRectangle(const QStringList& replacement, bool fitPaste = false)
+    {
+        const auto rectangle = *mouseRectangle_;
+        if (!EditRectangle(rectangle, replacement, fitPaste))
+            return false;
+        ClearMouseRectangle();
+        return true;
+    }
+
+    QPoint RectanglePosition(const QPointF& position) const
+    {
+        const auto cursor = cursorForPosition(position.toPoint());
+        const auto cell = QFontMetricsF(font()).horizontalAdvance(u' ');
+        qreal x = position.x() - contentOffset().x() - document()->documentMargin();
+        if (IsWrapped()) {
+            const auto row = cursor.block().text();
+            QTextLayout layout(row, font());
+            QTextOption option;
+            option.setTabStopDistance(tabStopDistance());
+            layout.setTextOption(option);
+            layout.beginLayout();
+            auto line = layout.createLine();
+            if (line.isValid()) {
+                line.setLineWidth(std::numeric_limits<int>::max());
+                x = line.cursorToX(cursor.positionInBlock());
+            }
+            layout.endLayout();
+        }
+        return {std::max(1, qRound(x / cell) + 1), cursor.blockNumber() + 1};
+    }
+
+    void UpdateMouseRectangle(const QPointF& position)
+    {
+        const auto target = RectanglePosition(position);
+        mouseRectangle_ = Rectangle{std::min(dragAnchor_->y(), target.y()),
+                                    std::max(dragAnchor_->y(), target.y()),
+                                    std::min(dragAnchor_->x(), target.x()),
+                                    std::max(dragAnchor_->x(), target.x())};
+        SelectRectangle(*mouseRectangle_);
+    }
+
+    struct Bounds { int start; int end; int padding; };
+
+    Bounds ColumnBounds(const QString& row, const Rectangle& rectangle) const
+    {
+        const auto cell = QFontMetricsF(font()).horizontalAdvance(u' ');
+        if (row.isEmpty())
+            return {0, 0, rectangle.left - 1};
+        QTextLayout layout(row, font());
+        QTextOption option;
+        option.setTabStopDistance(tabStopDistance());
+        option.setWrapMode(QTextOption::NoWrap);
+        option.setTextDirection(Qt::LeftToRight);
+        layout.setTextOption(option);
+        layout.beginLayout();
+        auto line = layout.createLine();
+        line.setLineWidth(std::numeric_limits<int>::max());
+        layout.endLayout();
+        const auto left = (rectangle.left - 1) * cell;
+        const auto right = (rectangle.right - 1) * cell;
+        const auto start = line.xToCursor(left);
+        const auto end = line.xToCursor(right);
+        const auto beyond = left - line.naturalTextWidth();
+        return {std::min(start, end), std::max(start, end),
+                beyond > 0 && cell > 0 ? qCeil(beyond / cell) : 0};
+    }
+
+    void ResizeGutter()
+    {
+        const auto metrics = fontMetrics();
+        const int width = lineNumbers_ ? 15 + metrics.horizontalAdvance(QString::number(blockCount())) : 0;
+        if (viewportMargins().left() != width)
+            setViewportMargins(width, 0, 0, 0);
+        const auto area = contentsRect();
+        gutter_.setGeometry(area.left(), area.top(), width, area.height());
+    }
+
+    void PaintGutter(const QRect& rect)
+    {
+        QPainter painter(&gutter_);
+        painter.fillRect(rect, palette().alternateBase());
+        painter.setPen(palette().color(QPalette::Mid));
+        painter.drawLine(gutter_.width() - 1, rect.top(), gutter_.width() - 1, rect.bottom());
+        painter.setFont(font());
+        painter.setPen(palette().color(QPalette::Text));
+        auto block = firstVisibleBlock();
+        while (block.isValid()) {
+            const auto top = blockBoundingGeometry(block).translated(contentOffset()).top();
+            if (top > rect.bottom())
+                break;
+            if (block.isVisible() && top + blockBoundingRect(block).height() >= rect.top()) {
+                painter.drawText(0, qRound(top), gutter_.width() - 6, fontMetrics().height(),
+                                 Qt::AlignRight | Qt::AlignVCenter, QString::number(block.blockNumber() + 1));
+            }
+            block = block.next();
+        }
+    }
+
+    void RestoreModel()
+    {
+        const auto position = textCursor().position();
+        {
+            const QScopedValueRollback restoring(restoring_, true);
+            const auto text = model_.Text();
+            setPlainText(QString::fromUtf16(text.data(), static_cast<qsizetype>(text.size())));
+        }
+        auto cursor = textCursor();
+        cursor.setPosition(std::min(position, document()->characterCount() - 1));
+        setTextCursor(cursor);
+        document()->setModified(Modified());
+    }
+
+    LineNumberArea gutter_{this, [this](const QRect& rect) { PaintGutter(rect); }};
+    sakura::Document model_;
+    bool rectangleMode_ = false;
+    std::optional<QPoint> dragAnchor_;
+    std::optional<Rectangle> mouseRectangle_;
+    bool restoring_ = false;
+    bool lineNumbers_ = true;
+    bool bom_ = false;
+    Encoding encoding_ = Encoding::Utf8;
+    Encoding savedEncoding_ = Encoding::Utf8;
+    QString path_;
+    QByteArray savedBytes_;
+    QByteArray ending_ = "\n";
+    SyntaxColors syntaxColors_;
+    std::unique_ptr<SourceHighlighter> highlighter_;
+};
+
+class Window : public QMainWindow {
+public:
+    explicit Window(bool persistRecent = true) : persistRecent_(persistRecent)
+    {
+        setWindowTitle("Sakura Editor Cross");
+        resize(900, 620);
+        menuBar()->setNativeMenuBar(false);
+        setCentralWidget(tabs_);
+        tabs_->setTabsClosable(true);
+        tabs_->setMovable(true);
+        tabs_->setDocumentMode(true);
+        tabs_->tabBar()->setElideMode(Qt::ElideMiddle);
+        tabs_->tabBar()->setExpanding(false);
+        tabs_->setStyleSheet(QStringLiteral(R"(
+            QTabWidget::pane { border: 0; border-top: 1px solid palette(mid); }
+            QTabBar::tab {
+                background: palette(window);
+                color: palette(window-text);
+                border: 1px solid palette(mid);
+                border-radius: 4px;
+                padding: 4px 9px;
+                margin: 2px 3px 2px 0;
+                max-width: 320px;
+            }
+            QTabBar::tab:selected {
+                background: palette(base);
+                border-bottom: 2px solid palette(highlight);
+            }
+        )"));
+        connect(tabs_, &QTabWidget::tabCloseRequested, this, &Window::CloseTab);
+        auto* file = menuBar()->addMenu(tr("&File"));
+        Register("new", file->addAction(tr("&New Tab"), QKeySequence::New, this, [this] { NewTab(); }));
+        Register("open", file->addAction(tr("&Open…"), QKeySequence::Open, this, [this] { ChooseFile(Encoding::Utf8); }));
+        Register("openCp932", file->addAction(tr("Open as CP932…"), this, [this] { ChooseFile(Encoding::Cp932); }));
+        BuildRecentMenu(file);
+        auto* encoding = file->addMenu(tr("Change Save Encoding"));
+        auto* formats = new QActionGroup(encoding);
+        utf8EncodingAction_ = encoding->addAction(tr("UTF-8"), this, [this] { ChooseSaveEncoding(Encoding::Utf8); });
+        cp932EncodingAction_ = encoding->addAction(tr("CP932 (Windows-31J)"), this,
+                                                   [this] { ChooseSaveEncoding(Encoding::Cp932); });
+        for (auto* action : {utf8EncodingAction_, cp932EncodingAction_}) {
+            action->setCheckable(true);
+            formats->addAction(action);
+        }
+        connect(tabs_, &QTabWidget::currentChanged, this, [this] { UpdateEncodingChecks(); });
+        Register("save", file->addAction(tr("&Save"), QKeySequence::Save, this, [this] { Save(Current()); }));
+        Register("saveAs", file->addAction(tr("Save &As…"), QKeySequence::SaveAs, this, [this] { Save(Current(), true); }));
+        Register("saveUtf8", file->addAction(tr("Save As UTF-8…"), this, [this] { Save(Current(), true, Encoding::Utf8); }));
+        Register("saveCp932", file->addAction(tr("Save As CP932…"), this, [this] { Save(Current(), true, Encoding::Cp932); }));
+        file->addSeparator();
+        Register("close", file->addAction(tr("&Close Tab"), QKeySequence::Close, this, [this] {
+            CloseTab(tabs_->currentIndex());
+        }));
+
+        file->addSeparator();
+        auto* quit = file->addAction(tr("&Quit"), QKeySequence::Quit, this, &Window::close);
+        quit->setMenuRole(QAction::NoRole);
+
+        auto* edit = menuBar()->addMenu(tr("&Edit"));
+        Register("undo", edit->addAction(tr("&Undo"), QKeySequence::Undo, this, [this] { Current().UndoEdit(); }));
+        Register("redo", edit->addAction(tr("&Redo"), QKeySequence::Redo, this, [this] { Current().RedoEdit(); }));
+        edit->addSeparator();
+        Register("cut", edit->addAction(tr("Cu&t"), QKeySequence::Cut, this, [this] { Current().cut(); }));
+        Register("copy", edit->addAction(tr("&Copy"), QKeySequence::Copy, this, [this] { Current().copy(); }));
+        Register("paste", edit->addAction(tr("&Paste"), QKeySequence::Paste, this, [this] { Current().paste(); }));
+#ifdef Q_OS_MAC
+        if (HasMacWritingToolsAPI()) {
+            edit->addSeparator();
+            Register("writingTools", edit->addAction(tr("Writing Tools…"), this, &Window::ShowWritingTools));
+        }
+#endif
+        rectangleAction_ = edit->addAction(tr("Mouse Rectangle Selection"));
+        rectangleAction_->setCheckable(true);
+        connect(rectangleAction_, &QAction::toggled, this, [this](bool enabled) {
+            for (int tab = 0; tab < tabs_->count(); ++tab)
+                static_cast<Editor*>(tabs_->widget(tab))->SetRectangleMode(enabled);
+            UpdateRectangleStatus();
+        });
+        Register("rectangle", rectangleAction_);
+        Register("rectangleByNumbers",
+                 edit->addAction(tr("Rectangle by Line and Column…"), this, &Window::ShowRectangle));
+        auto* search = menuBar()->addMenu(tr("&Search"));
+        Register("find", search->addAction(tr("&Find and Replace…"), QKeySequence::Find, this, &Window::ShowSearch));
+        Register("grep", search->addAction(tr("&Grep Folder…"), this, &Window::ShowGrep));
+        auto* view = menuBar()->addMenu(tr("&View"));
+        lineNumbersAction_ = view->addAction(tr("Show &Line Numbers"));
+        lineNumbersAction_->setCheckable(true);
+        lineNumbersAction_->setChecked(settings_.value("view/lineNumbers", true).toBool());
+        connect(lineNumbersAction_, &QAction::toggled, this, [this](bool visible) {
+            settings_.setValue("view/lineNumbers", visible);
+            for (int tab = 0; tab < tabs_->count(); ++tab)
+                static_cast<Editor*>(tabs_->widget(tab))->SetLineNumbers(visible);
+        });
+        Register("lineNumbers", lineNumbersAction_);
+        wrapAction_ = view->addAction(tr("Wrap Long Lines"));
+        wrapAction_->setCheckable(true);
+        wrapAction_->setChecked(settings_.value("view/wrap", false).toBool());
+        connect(wrapAction_, &QAction::toggled, this, [this](bool enabled) {
+            settings_.setValue("view/wrap", enabled);
+            for (int i = 0; i < tabs_->count(); ++i)
+                static_cast<Editor*>(tabs_->widget(i))->SetWrap(enabled);
+        });
+        Register("wrap", wrapAction_);
+        auto* syntax = view->addAction(tr("C++ Syntax Highlighting"));
+        syntax->setCheckable(true);
+        syntax->setChecked(settings_.value("view/syntax", false).toBool());
+        connect(syntax, &QAction::toggled, this, [this](bool enabled) {
+            settings_.setValue("view/syntax", enabled);
+            for (int i = 0; i < tabs_->count(); ++i)
+                static_cast<Editor*>(tabs_->widget(i))->SetHighlight(enabled);
+        });
+        syntaxAction_ = syntax;
+        Register("syntax", syntax);
+        Register("syntaxColors", view->addAction(tr("C++ Syntax Colors…"), this, &Window::ConfigureSyntaxColors));
+        view->addSeparator();
+        auto* preferences = view->addAction(tr("Preferences…"), QKeySequence::Preferences,
+                                            this, &Window::ShowPreferences);
+        preferences->setMenuRole(QAction::NoRole);
+        Register("preferences", preferences);
+        auto* keys = view->addAction(tr("Configure Function Keys…"), this, &Window::ConfigureKeys);
+        keys->setMenuRole(QAction::NoRole);
+        auto* language = view->addMenu(tr("Menu Language"));
+        auto* languages = new QActionGroup(language);
+        for (const auto& pair : {std::pair{"ja", "日本語"}, std::pair{"en", "English"}}) {
+            auto* choice = language->addAction(QString::fromUtf8(pair.second));
+            choice->setCheckable(true);
+            const auto code = QString::fromLatin1(pair.first);
+            choice->setChecked(settings_.value("view/language", "ja") == code);
+            languages->addAction(choice);
+            languageActions_.insert(code, choice);
+            connect(choice, &QAction::triggered, this, [this, code] {
+                SetLanguage(code);
+            });
+        }
+        UpdateMenuLanguage(settings_.value("view/language", "ja") == QStringLiteral("ja"));
+        ApplyFunctionKeys();
+#ifdef Q_OS_MAC
+        if (QApplication::platformName() == QStringLiteral("cocoa"))
+            CreateMacMenuBar();
+#endif
+        NewTab();
+    }
+
+    bool TriggerFunctionSlot(int slot)
+    {
+        if (!isActiveWindow() || QApplication::activeModalWidget() || QApplication::activePopupWidget())
+            return false;
+        auto* action = alternateActions_.at(slot - 1);
+        if (!action || !action->isEnabled())
+            return false;
+        action->trigger();
+        return true;
+    }
+
+    bool SmokeTest()
+    {
+#ifdef Q_OS_MAC
+        if (!TestMacFunctionKeyMapping())
+            return FailFileTest("native mapping for Japanese kana key events", {});
+#endif
+        QList<QKeySequence> bindings(commands_.size());
+        bindings[0] = AlternateFunctionKey(1);
+        if (ShortcutError(bindings).isEmpty())
+            return FailFileTest("reserved function shortcut", {});
+        bindings[0] = QKeySequence(Qt::ControlModifier | Qt::ShiftModifier | Qt::Key_U);
+        bindings[1] = bindings[0];
+        if (ShortcutError(bindings).isEmpty())
+            return FailFileTest("duplicate custom shortcut", {});
+        bindings[1] = {};
+        if (!ShortcutError(bindings).isEmpty())
+            return FailFileTest("valid custom shortcut", {});
+        bool preferencesVisible = false;
+        QTimer::singleShot(0, this, [&] {
+            if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+                const auto* pages = dialog->findChild<QTabWidget*>();
+                const auto* table = dialog->findChild<QTableWidget*>();
+                preferencesVisible = pages && pages->count() == 2 && table &&
+                    table->rowCount() == commands_.size() && qobject_cast<QKeySequenceEdit*>(table->cellWidget(0, 2));
+                dialog->reject();
+            }
+        });
+        ShowPreferences();
+        if (!preferencesVisible)
+            return FailFileTest("preferences pages and shortcut editor", {});
+        Editor metrics;
+        metrics.SetEditorMetrics(18, 8);
+        if (metrics.font().pointSize() != 18 ||
+            !qFuzzyCompare(metrics.tabStopDistance(), QFontMetricsF(metrics.font()).horizontalAdvance(u' ') * 8))
+            return FailFileTest("font size and tab width settings", {});
+        QApplication::processEvents();
+        if (menuBar()->isNativeMenuBar() || !menuBar()->isVisible() ||
+            menuBar()->geometry().bottom() >= tabs_->geometry().top())
+            return FailFileTest("menu bar is inside the window above tabs", {});
+#ifdef Q_OS_MAC
+        if (QApplication::platformName() == QStringLiteral("cocoa")) {
+            if (!nativeMenu_ || !nativeMenu_->isNativeMenuBar() ||
+                nativeMenu_->actions().size() != menuBar()->actions().size())
+                return FailFileTest("both native and window menu bars", {});
+            const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+            if (HasMacWritingToolsAPI() &&
+                (!HasNativeMenuItem(japanese ? QStringLiteral("編集") : QStringLiteral("Edit"),
+                                    japanese ? QStringLiteral("文章作成ツール…") : QStringLiteral("Writing Tools…")) ||
+                 !TestMacWritingToolsPanel()))
+                return FailFileTest("macOS Edit menu and Writing Tools text panel", {});
+        }
+#endif
+        if (!InterfaceSmokeTest())
+            return false;
+        auto& first = Current();
+        first.SetLineNumbers(false);
+        if (first.HasLineNumbers())
+            return false;
+        first.SetLineNumbers(true);
+        if (!first.HasLineNumbers())
+            return false;
+        ApplyFunctionKeys(20, QStringLiteral("save"));
+        const auto save = std::find_if(commands_.begin(), commands_.end(), [](const Command& command) {
+            return command.id == QStringLiteral("save");
+        });
+        if (save == commands_.end() || alternateActions_.at(19) != save->action)
+            return false;
+        ApplyFunctionKeys();
+        first.insertPlainText(QStringLiteral("桜\nABC"));
+        if (!first.Modified() || first.toPlainText() != QStringLiteral("桜\nABC"))
+            return false;
+        first.UndoEdit();
+        if (first.Modified() || !first.toPlainText().isEmpty())
+            return false;
+        first.RedoEdit();
+        if (first.toPlainText() != QStringLiteral("桜\nABC"))
+            return false;
+        auto range = first.textCursor();
+        range.setPosition(0);
+        range.setPosition(2, QTextCursor::KeepAnchor);
+        range.removeSelectedText();
+        if (first.toPlainText() != QStringLiteral("ABC"))
+            return false;
+        first.UndoEdit();
+        if (first.toPlainText() != QStringLiteral("桜\nABC"))
+            return false;
+
+        NewTab();
+        auto& second = Current();
+        if (&first == &second || second.Modified())
+            return false;
+        QInputMethodEvent composition(QStringLiteral("さくら"), {});
+        QApplication::sendEvent(&second, &composition);
+        if (second.Modified())
+            return false;
+        QInputMethodEvent commit;
+        commit.setCommitString(QStringLiteral("桜🌸"));
+        QApplication::sendEvent(&second, &commit);
+        if (!second.Modified() || second.toPlainText() != QStringLiteral("桜🌸"))
+            return false;
+        second.UndoEdit();
+        if (second.Modified() || !second.toPlainText().isEmpty())
+            return false;
+        CloseTab(tabs_->currentIndex());
+        return &Current() == &first && first.toPlainText() == QStringLiteral("桜\nABC") &&
+            RecentFilesSmokeTest() && RectangleSmokeTest() && EncodingSmokeTest() && SearchSmokeTest() && FileSmokeTest();
+    }
+
+protected:
+    void closeEvent(QCloseEvent* event) override
+    {
+        for (int i = 0; i < tabs_->count(); ++i) {
+            if (!ConfirmClose(*static_cast<Editor*>(tabs_->widget(i)))) {
+                event->ignore();
+                return;
+            }
+        }
+        event->accept();
+    }
+
+private:
+    bool InterfaceSmokeTest()
+    {
+        for (const bool japanese : {true, false}) {
+            UpdateMenuLanguage(japanese);
+            const auto title = japanese ? QStringLiteral("表示") : QStringLiteral("&View");
+            const auto label = japanese ? QStringLiteral("ファンクションキー設定…") :
+                                          QStringLiteral("Configure Function Keys…");
+            bool visible = false;
+            for (const auto* action : menuBar()->actions()) {
+                if (action->text() != title || !action->menu())
+                    continue;
+                for (const auto* entry : action->menu()->actions()) {
+                    if (entry->text() == label && entry->isVisible() && entry->menuRole() == QAction::NoRole)
+                        visible = true;
+                }
+            }
+            if (!visible)
+                return FailFileTest("visible function-key menu in both languages", label);
+        }
+        UpdateMenuLanguage(settings_.value("view/language", "ja") == QStringLiteral("ja"));
+
+        rectangleAction_->trigger();
+        if (!rectangleAction_->isChecked() || !Current().RectangleMode() || QApplication::activeModalWidget())
+            return FailFileTest("rectangle command enables mouse selection", {});
+        rectangleAction_->trigger();
+        if (Current().RectangleMode())
+            return FailFileTest("rectangle command restores normal selection", {});
+
+        Editor editor;
+        editor.SetRectangleMode(true);
+        editor.setFont(QFont(QStringLiteral("Menlo"), 12));
+        editor.resize(250, 160);
+        editor.show();
+        editor.insertPlainText(QStringLiteral("abc\nxyz"));
+        QApplication::processEvents();
+        const auto pointAt = [&](int offset) {
+            QTextCursor cursor(editor.document());
+            cursor.setPosition(offset);
+            return QPointF(editor.cursorRect(cursor).topLeft() + QPoint(0, 3));
+        };
+        const auto start = pointAt(1);
+        const auto end = pointAt(6);
+        const auto drag = [&](QEvent::Type type, const QPointF& point, Qt::MouseButton changed,
+                              Qt::MouseButtons held) {
+            QMouseEvent event(type, point, editor.viewport()->mapToGlobal(point.toPoint()),
+                              changed, held, Qt::NoModifier);
+            QApplication::sendEvent(editor.viewport(), &event);
+        };
+        drag(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+        drag(QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton);
+        drag(QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
+        const auto rectangle = editor.DragRectangle();
+        if (!rectangle || rectangle->firstLine != 1 || rectangle->lastLine != 2 ||
+            rectangle->left != 2 || rectangle->right != 3)
+            return FailFileTest("mouse drag rectangle", {});
+        QKeyEvent command(QEvent::KeyPress, Qt::Key_Control, Qt::ControlModifier);
+        QApplication::sendEvent(&editor, &command);
+        if (!editor.DragRectangle())
+            return FailFileTest("Command key preserves rectangle", {});
+        const auto endOnScreen = editor.viewport()->mapToGlobal(end.toPoint());
+        QMouseEvent rightPress(QEvent::MouseButtonPress, end, endOnScreen,
+                               Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+        QApplication::sendEvent(editor.viewport(), &rightPress);
+        QContextMenuEvent context(QContextMenuEvent::Mouse, end.toPoint(), endOnScreen);
+        const bool isolatedClipboard = QApplication::platformName() == QStringLiteral("offscreen");
+        bool menuPreservedSelection = false;
+        QTimer::singleShot(0, &editor, [&] {
+            auto* menu = editor.findChild<QMenu*>();
+            menuPreservedSelection = menu && menu->actions().size() == 4 && editor.DragRectangle().has_value();
+            if (!menu)
+                return;
+            if (isolatedClipboard && menuPreservedSelection) {
+                menu->setActiveAction(menu->actions().at(1));
+                QKeyEvent activate(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+                QApplication::sendEvent(menu, &activate);
+            } else {
+                menu->hide();
+            }
+        });
+        QApplication::sendEvent(editor.viewport(), &context);
+        if (!menuPreservedSelection || !editor.DragRectangle())
+            return FailFileTest("right-click menu preserves rectangle", {});
+        if (isolatedClipboard) {
+            const auto copied = QApplication::clipboard()->text();
+            Editor target;
+            target.SetRectangleMode(true);
+            target.show();
+            QApplication::processEvents();
+            const QPoint click = target.cursorRect().topLeft() + QPoint(0, 3);
+            const auto screen = target.viewport()->mapToGlobal(click);
+            QMouseEvent clickPress(QEvent::MouseButtonPress, click, screen,
+                                   Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QMouseEvent clickRelease(QEvent::MouseButtonRelease, click, screen,
+                                     Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(target.viewport(), &clickPress);
+            QApplication::sendEvent(target.viewport(), &clickRelease);
+            if (target.DragRectangle())
+                return FailFileTest("single click places caret in rectangle mode", {});
+            bool pasteMenuAvailable = false;
+            QTimer::singleShot(0, &target, [&] {
+                if (auto* menu = target.findChild<QMenu*>()) {
+                    auto* paste = menu->actions().at(2);
+                    const auto language = settings_.value("view/language", "ja").toString();
+                    pasteMenuAvailable = paste->isEnabled() &&
+                        paste->text() == (language == QStringLiteral("ja") ? QStringLiteral("貼り付け")
+                                                                         : QStringLiteral("Paste"));
+                    if (!pasteMenuAvailable) {
+                        menu->hide();
+                        return;
+                    }
+                    menu->setActiveAction(paste);
+                    QKeyEvent activate(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+                    QApplication::sendEvent(menu, &activate);
+                }
+            });
+            QContextMenuEvent pasteContext(QContextMenuEvent::Mouse, click, screen);
+            QApplication::sendEvent(target.viewport(), &pasteContext);
+            if (!pasteMenuAvailable || copied != QStringLiteral("b\ny") || target.toPlainText() != copied)
+                return FailFileTest("right-click copy and paste at a clicked caret", copied);
+        }
+        QKeyEvent replace(QEvent::KeyPress, Qt::Key_Exclam, Qt::NoModifier, QStringLiteral("!"));
+        QApplication::sendEvent(&editor, &replace);
+        if (editor.toPlainText() != QStringLiteral("a!c\nx!z"))
+            return FailFileTest("mouse rectangle replacement", {});
+        editor.UndoEdit();
+        if (editor.toPlainText() != QStringLiteral("abc\nxyz"))
+            return FailFileTest("mouse rectangle undo", {});
+
+        const QString longLine = QString(18, u'a') + u' ' + QString(21, u'b') + u' ' + QString(110, u'c');
+        editor.setPlainText(longLine);
+        editor.SetWrap(true);
+        QApplication::processEvents();
+        if (!editor.IsWrapped() || editor.document()->firstBlock().layout()->lineCount() < 2 ||
+            editor.document()->firstBlock().layout()->lineAt(0).textLength() <= 19)
+            return FailFileTest("wrapped long line", {});
+        editor.SetWrap(false);
+        QApplication::processEvents();
+        return !editor.IsWrapped() && editor.document()->firstBlock().layout()->lineCount() == 1 &&
+            editor.toPlainText() == longLine;
+    }
+
+#ifdef Q_OS_MAC
+    void MirrorMenu(const QMenu* source, QMenu* target)
+    {
+        const auto refreshTitle = [source, target] { target->setTitle(source->title()); };
+        refreshTitle();
+        connect(source->menuAction(), &QAction::changed, target, refreshTitle);
+        for (auto* item : source->actions()) {
+            if (auto* submenu = item->menu()) {
+                MirrorMenu(submenu, target->addMenu(QString()));
+                continue;
+            }
+            if (item->isSeparator()) {
+                target->addSeparator();
+                continue;
+            }
+            auto* mirror = target->addAction(item->text());
+            const auto original = item->property("englishLabel").toString();
+            if (original == QStringLiteral("&Quit"))
+                mirror->setMenuRole(QAction::QuitRole);
+            else if (original == QStringLiteral("Preferences…"))
+                mirror->setMenuRole(QAction::PreferencesRole);
+            else
+                mirror->setMenuRole(QAction::NoRole);
+            const auto sync = [item, mirror] {
+                mirror->setText(item->text());
+                mirror->setCheckable(item->isCheckable());
+                mirror->setChecked(item->isChecked());
+                mirror->setEnabled(item->isEnabled());
+                mirror->setVisible(item->isVisible());
+            };
+            sync();
+            connect(item, &QAction::changed, mirror, sync);
+            connect(mirror, &QAction::triggered, item, [item, sync] {
+                item->trigger();
+                sync();
+            });
+        }
+    }
+
+    void CreateMacMenuBar()
+    {
+        nativeMenu_ = std::make_unique<QMenuBar>();
+        nativeMenu_->setNativeMenuBar(true);
+        for (const auto* action : menuBar()->actions()) {
+            if (const auto* source = action->menu())
+                MirrorMenu(source, nativeMenu_->addMenu(QString()));
+        }
+    }
+
+    void ShowWritingTools()
+    {
+        auto& editor = Current();
+        const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+        auto cursor = editor.textCursor();
+        if (!cursor.hasSelection()) {
+            cursor.movePosition(QTextCursor::StartOfBlock);
+            cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+        }
+        const auto text = cursor.selectedText().replace(QChar::ParagraphSeparator, u'\n');
+        if (text.trimmed().isEmpty()) {
+            QMessageBox::information(this, japanese ? QStringLiteral("文章作成ツール") : QStringLiteral("Writing Tools"),
+                japanese ? QStringLiteral("処理する文章を選択してください。")
+                         : QStringLiteral("Select the text you want to work on."));
+            return;
+        }
+        const auto edited = EditWithMacWritingTools(text, japanese);
+        if (edited && *edited != text) {
+            cursor.insertText(*edited);
+            editor.setTextCursor(cursor);
+        }
+    }
+#endif
+
+    void SetLanguage(const QString& code)
+    {
+        settings_.setValue("view/language", code);
+        if (auto* action = languageActions_.value(code))
+            action->setChecked(true);
+        UpdateMenuLanguage(code == QStringLiteral("ja"));
+        UpdateRectangleStatus();
+    }
+
+    int DefaultFontSize() const
+    {
+        return std::max(8, QFontDatabase::systemFont(QFontDatabase::FixedFont).pointSize());
+    }
+
+    void ApplyEditorMetrics(Editor& editor)
+    {
+        editor.SetEditorMetrics(std::clamp(settings_.value("editor/fontSize", DefaultFontSize()).toInt(), 8, 36),
+                                std::clamp(settings_.value("editor/tabWidth", 4).toInt(), 1, 16));
+    }
+
+    void UpdateRectangleStatus()
+    {
+        if (!rectangleAction_->isChecked()) {
+            if (statusBar()->isVisible())
+                statusBar()->hide();
+            return;
+        }
+        statusBar()->show();
+        statusBar()->showMessage(settings_.value("view/language", "ja") == QStringLiteral("ja")
+            ? QStringLiteral("矩形選択モード：本文をドラッグして範囲を選択")
+            : QStringLiteral("Rectangle selection: drag in the text to select a range"));
+    }
+
+    void UpdateMenuLanguage(bool japanese)
+    {
+        static const QHash<QString, QString> labels{
+            {"&File","ファイル"},{"&Edit","編集"},{"&Search","検索"},{"&View","表示"},
+            {"&New Tab","新しいタブ"},{"&Open…","開く…"},{"Open as CP932…","CP932で開く…"},
+            {"Recently Opened Files","最近開いたファイル"},{"Change Save Encoding","保存文字コードを変更"},
+            {"&Save","保存"},{"Save &As…","別名で保存…"},{"Save As UTF-8…","UTF-8で別名保存…"},
+            {"Save As CP932…","CP932で別名保存…"},{"&Close Tab","タブを閉じる"},
+            {"&Undo","元に戻す"},{"&Redo","やり直す"},{"Cu&t","切り取り"},{"&Copy","コピー"},
+            {"&Paste","貼り付け"},{"Mouse Rectangle Selection","マウスで矩形選択"},
+            {"Rectangle by Line and Column…","矩形範囲を数値で指定…"},
+            {"&Find and Replace…","検索・置換…"},{"&Grep Folder…","フォルダ内検索…"},
+            {"Show &Line Numbers","行番号を表示"},{"Wrap Long Lines","長い行を折り返す"},
+            {"C++ Syntax Highlighting","C++構文を色分け"},{"Configure Function Keys…","ファンクションキー設定…"},
+            {"Menu Language","メニュー言語"},{"Preferences…","設定…"},
+            {"Writing Tools…","文章作成ツール…"},
+            {"C++ Syntax Colors…","C++構文の色設定…"},{"&Quit","終了"}
+        };
+        for (auto* action : menuBar()->actions()) {
+            TranslateAction(action, labels, japanese);
+            if (auto* menu = action->menu()) {
+                for (auto* item : menu->actions())
+                    TranslateAction(item, labels, japanese);
+            }
+        }
+        RefreshRecentMenu(japanese);
+    }
+
+    static void TranslateAction(QAction* action, const QHash<QString, QString>& labels, bool japanese)
+    {
+        auto original = action->property("englishLabel");
+        if (!original.isValid()) {
+            original = action->text();
+            action->setProperty("englishLabel", original);
+        }
+        const auto text = original.toString();
+        action->setText(japanese ? labels.value(text, text) : text);
+    }
+
+    struct Command {
+        QString id;
+        QAction* action;
+        QList<QKeySequence> standard;
+    };
+
+    void Register(const char* id, QAction* action)
+    {
+        commands_.push_back({QString::fromLatin1(id), action, action->shortcuts()});
+    }
+
+    static QString FunctionKeyPath(int key)
+    {
+        return QStringLiteral("functionKeys/F%1").arg(key);
+    }
+
+    static QKeySequence AlternateFunctionKey(int key)
+    {
+        const int code = key <= 10 ? Qt::Key_0 + key % 10 : Qt::Key_A + key - 11;
+#ifdef Q_OS_MAC
+        // Qt::MetaModifier is the physical Control key on macOS.
+        constexpr auto modifier = Qt::MetaModifier;
+#else
+        constexpr auto modifier = Qt::ControlModifier;
+#endif
+        return QKeySequence(QKeyCombination(modifier | Qt::ShiftModifier, static_cast<Qt::Key>(code)));
+    }
+
+    void ApplyFunctionKeys(int pendingKey = 0, const QString& pendingCommand = {})
+    {
+        const bool useFKeys = settings_.value("functionKeys/alsoUseFKeys", false).toBool();
+        alternateActions_.fill(nullptr);
+        for (const auto& command : commands_) {
+            auto keys = command.standard;
+            const auto custom = QKeySequence::fromString(
+                settings_.value(QStringLiteral("keyBindings/") + command.id).toString(),
+                QKeySequence::PortableText);
+            if (!custom.isEmpty() && !keys.contains(custom))
+                keys.append(custom);
+            for (int key = 1; key <= 20; ++key) {
+                const auto id = key == pendingKey ? pendingCommand :
+                    settings_.value(FunctionKeyPath(key)).toString();
+                if (id != command.id)
+                    continue;
+                alternateActions_.at(key - 1) = command.action;
+#ifdef Q_OS_MAC
+                if (QApplication::platformName() != QStringLiteral("cocoa"))
+#endif
+                    keys.append(AlternateFunctionKey(key));
+                if (useFKeys)
+                    keys.append(QKeySequence(Qt::Key_F1 + key - 1));
+            }
+            command.action->setShortcuts(keys);
+        }
+    }
+
+    QString ShortcutError(const QList<QKeySequence>& custom) const
+    {
+        const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+        for (int i = 0; i < custom.size(); ++i) {
+            const auto& shortcut = custom.at(i);
+            if (shortcut.isEmpty())
+                continue;
+            const auto modifiers = shortcut[0].keyboardModifiers();
+            if (shortcut.count() != 1 || !(modifiers & (Qt::ControlModifier | Qt::MetaModifier)))
+                return japanese ? QStringLiteral("追加キーには Command または Control を含めてください。")
+                                : QStringLiteral("Use a single shortcut containing Command or Control.");
+            for (int slot = 1; slot <= 20; ++slot) {
+                if (shortcut == AlternateFunctionKey(slot))
+                    return japanese ? QStringLiteral("このキーはファンクションキーの代替操作用です。")
+                                    : QStringLiteral("This shortcut is reserved for the function-key alternatives.");
+            }
+            for (int other = 0; other < commands_.size(); ++other) {
+                if (other != i && (custom.at(other) == shortcut || commands_.at(other).standard.contains(shortcut)))
+                    return japanese ? QStringLiteral("「%1」とキーが重複しています。")
+                                          .arg(commands_.at(other).action->text().remove(u'&'))
+                                    : QStringLiteral("This shortcut conflicts with %1.")
+                                          .arg(commands_.at(other).action->text().remove(u'&'));
+            }
+            for (const auto reserved : {QKeySequence::Quit, QKeySequence::SelectAll}) {
+                if (QKeySequence::keyBindings(reserved).contains(shortcut))
+                    return japanese ? QStringLiteral("このキーはアプリ共通操作に使用されています。")
+                                    : QStringLiteral("This shortcut is used by a standard app command.");
+            }
+        }
+        return {};
+    }
+
+    SyntaxColors ReadSyntaxColors() const
+    {
+        SyntaxColors colors;
+        for (int i = 0; i < TokenCount; ++i)
+            colors[i] = QColor(settings_.value(QString::fromLatin1(syntaxColorKeys[i])).toString());
+        return colors;
+    }
+
+    void ConfigureSyntaxColors()
+    {
+        const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+        const auto label = [japanese](const char* en, const char* ja) {
+            return QString::fromUtf8(japanese ? ja : en);
+        };
+        QDialog dialog(this);
+        dialog.setWindowTitle(label("C++ Syntax Colors", "C++構文の色設定"));
+        QFormLayout layout(&dialog);
+        auto colors = ReadSyntaxColors();
+        std::array<QPushButton*, TokenCount> swatches{};
+        const std::array<QString, TokenCount> names{
+            label("Keywords", "キーワード"), label("Numbers", "数値"),
+            label("Strings and characters", "文字列・文字"), label("Comments", "コメント")
+        };
+        const auto update = [&](int i) {
+            const auto color = colors[i].isValid() ? colors[i] : DefaultSyntaxColor(i);
+            QPixmap swatch(22, 14);
+            swatch.fill(color);
+            swatches[i]->setIcon(QIcon(swatch));
+            swatches[i]->setText(colors[i].isValid() ? color.name().toUpper() : label("Default", "既定色"));
+        };
+        for (int i = 0; i < TokenCount; ++i) {
+            swatches[i] = new QPushButton(&dialog);
+            swatches[i]->setAccessibleName(names[i]);
+            update(i);
+            layout.addRow(names[i], swatches[i]);
+            connect(swatches[i], &QPushButton::clicked, &dialog, [&, i] {
+                const auto color = QColorDialog::getColor(colors[i].isValid() ? colors[i] : DefaultSyntaxColor(i),
+                                                          &dialog, names[i]);
+                if (color.isValid()) {
+                    colors[i] = color;
+                    update(i);
+                }
+            });
+        }
+        QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::RestoreDefaults);
+        buttons.button(QDialogButtonBox::Ok)->setText(label("Apply", "適用"));
+        buttons.button(QDialogButtonBox::Cancel)->setText(label("Cancel", "キャンセル"));
+        auto* defaults = buttons.button(QDialogButtonBox::RestoreDefaults);
+        defaults->setText(label("Restore defaults", "既定色に戻す"));
+        layout.addRow(&buttons);
+        connect(defaults, &QPushButton::clicked, &dialog, [&] {
+            colors = {};
+            for (int i = 0; i < TokenCount; ++i)
+                update(i);
+        });
+        connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted)
+            return;
+        for (int i = 0; i < TokenCount; ++i) {
+            const auto key = QString::fromLatin1(syntaxColorKeys[i]);
+            if (colors[i].isValid())
+                settings_.setValue(key, colors[i].name());
+            else
+                settings_.remove(key);
+        }
+        for (int i = 0; i < tabs_->count(); ++i)
+            static_cast<Editor*>(tabs_->widget(i))->SetSyntaxColors(colors);
+        syntaxAction_->setChecked(true);
+    }
+
+    void ShowPreferences()
+    {
+        const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+        const auto label = [japanese](const char* en, const char* ja) {
+            return QString::fromUtf8(japanese ? ja : en);
+        };
+        QDialog dialog(this);
+        dialog.setWindowTitle(label("Preferences", "設定"));
+        dialog.resize(620, 480);
+        QVBoxLayout layout(&dialog);
+        QTabWidget pages;
+        layout.addWidget(&pages, 1);
+
+        QWidget editorPage;
+        QFormLayout editorForm(&editorPage);
+        QCheckBox numbers, wrap, syntax;
+        numbers.setChecked(lineNumbersAction_->isChecked());
+        wrap.setChecked(wrapAction_->isChecked());
+        syntax.setChecked(syntaxAction_->isChecked());
+        QSpinBox size, tabs;
+        size.setRange(8, 36);
+        size.setValue(settings_.value("editor/fontSize", DefaultFontSize()).toInt());
+        tabs.setRange(1, 16);
+        tabs.setValue(settings_.value("editor/tabWidth", 4).toInt());
+        QComboBox language;
+        language.addItem(QStringLiteral("日本語"), QStringLiteral("ja"));
+        language.addItem(QStringLiteral("English"), QStringLiteral("en"));
+        language.setCurrentIndex(japanese ? 0 : 1);
+        editorForm.addRow(label("Menu language", "メニュー言語"), &language);
+        editorForm.addRow(label("Show line numbers", "行番号を表示"), &numbers);
+        editorForm.addRow(label("Wrap long lines", "長い行を折り返す"), &wrap);
+        editorForm.addRow(label("C++ syntax highlighting", "C++構文を色分け"), &syntax);
+        editorForm.addRow(label("Editor font size (pt)", "本文の文字サイズ（pt）"), &size);
+        editorForm.addRow(label("Tab width (columns)", "タブ幅（桁）"), &tabs);
+        pages.addTab(&editorPage, label("Editor", "エディタ"));
+
+        QWidget bindingPage;
+        QVBoxLayout bindingLayout(&bindingPage);
+        QTableWidget bindings(commands_.size(), 3);
+        bindings.setHorizontalHeaderLabels({label("Command", "機能"), label("Standard", "標準キー"),
+                                             label("Additional shortcut", "追加キー")});
+        bindings.setEditTriggers(QAbstractItemView::NoEditTriggers);
+        bindings.verticalHeader()->hide();
+        bindings.horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        bindings.horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        bindings.horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+        QList<QKeySequenceEdit*> editors;
+        for (int row = 0; row < commands_.size(); ++row) {
+            const auto& command = commands_.at(row);
+            const auto name = command.action->text().remove(u'&');
+            bindings.setItem(row, 0, new QTableWidgetItem(name));
+            bindings.setItem(row, 1, new QTableWidgetItem(
+                command.standard.isEmpty() ? QString() : command.standard.first().toString(QKeySequence::NativeText)));
+            auto* key = new QKeySequenceEdit(QKeySequence::fromString(
+                settings_.value(QStringLiteral("keyBindings/") + command.id).toString(), QKeySequence::PortableText));
+            key->setMaximumSequenceLength(1);
+            key->setClearButtonEnabled(true);
+            key->setAccessibleName(name);
+            bindings.setCellWidget(row, 2, key);
+            editors.append(key);
+        }
+        bindings.resizeRowsToContents();
+        bindingLayout.addWidget(&bindings);
+        QLabel status;
+        status.setWordWrap(true);
+        bindingLayout.addWidget(&status);
+        pages.addTab(&bindingPage, label("Keyboard shortcuts", "キーバインド"));
+
+        QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::RestoreDefaults);
+        buttons.button(QDialogButtonBox::Ok)->setText(label("Apply", "適用"));
+        buttons.button(QDialogButtonBox::Cancel)->setText(label("Cancel", "キャンセル"));
+        auto* reset = buttons.button(QDialogButtonBox::RestoreDefaults);
+        reset->setText(label("Restore defaults on this page", "このページの初期値に戻す"));
+        layout.addWidget(&buttons);
+        connect(reset, &QPushButton::clicked, &dialog, [&] {
+            if (pages.currentWidget() == &bindingPage) {
+                for (auto* key : editors)
+                    key->clear();
+                status.clear();
+                return;
+            }
+            numbers.setChecked(true);
+            wrap.setChecked(false);
+            syntax.setChecked(false);
+            language.setCurrentIndex(0);
+            size.setValue(DefaultFontSize());
+            tabs.setValue(4);
+        });
+        connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+            QList<QKeySequence> custom;
+            for (const auto* key : editors)
+                custom.append(key->keySequence());
+            const auto error = ShortcutError(custom);
+            if (!error.isEmpty()) {
+                status.setText(error);
+                pages.setCurrentWidget(&bindingPage);
+                return;
+            }
+            for (int i = 0; i < commands_.size(); ++i)
+                settings_.setValue(QStringLiteral("keyBindings/") + commands_.at(i).id,
+                                   custom.at(i).toString(QKeySequence::PortableText));
+            settings_.setValue("editor/fontSize", size.value());
+            settings_.setValue("editor/tabWidth", tabs.value());
+            lineNumbersAction_->setChecked(numbers.isChecked());
+            wrapAction_->setChecked(wrap.isChecked());
+            syntaxAction_->setChecked(syntax.isChecked());
+            SetLanguage(language.currentData().toString());
+            for (int i = 0; i < tabs_->count(); ++i)
+                ApplyEditorMetrics(*static_cast<Editor*>(tabs_->widget(i)));
+            ApplyFunctionKeys();
+            dialog.accept();
+        });
+        dialog.exec();
+    }
+
+    void ConfigureKeys()
+    {
+        const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+        const auto label = [japanese](const char* en, const char* ja) {
+            return QString::fromUtf8(japanese ? ja : en);
+        };
+        QDialog dialog(this);
+        dialog.setWindowTitle(label("Configure Function Keys", "ファンクションキー設定"));
+        dialog.resize(800, 510);
+        QVBoxLayout layout(&dialog);
+        QLabel hint(label("Select a key on the left and a command on the right.",
+                          "左の一覧でキーを選び、右の一覧で機能を選んでください。"));
+        layout.addWidget(&hint);
+        auto* columns = new QHBoxLayout;
+        layout.addLayout(columns, 1);
+        QTableWidget keys(20, 3);
+        keys.setHorizontalHeaderLabels({label("Slot", "キー枠"), label("Shortcut", "代替キー"),
+                                        label("Assigned command", "割り当て済みの機能")});
+        keys.verticalHeader()->hide();
+        keys.horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        keys.horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        keys.horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+        keys.setSelectionBehavior(QAbstractItemView::SelectRows);
+        keys.setSelectionMode(QAbstractItemView::SingleSelection);
+        keys.setEditTriggers(QAbstractItemView::NoEditTriggers);
+        columns->addWidget(&keys, 2);
+
+        QListWidget commands;
+        commands.setAccessibleName(label("Commands", "機能一覧"));
+        commands.addItem(label("Unassigned", "未割り当て"));
+        commands.item(0)->setData(Qt::UserRole, QString());
+        for (const auto& entry : commands_) {
+            auto name = entry.action->text();
+            commands.addItem(name.remove(QLatin1Char('&')));
+            commands.item(commands.count() - 1)->setData(Qt::UserRole, entry.id);
+        }
+        columns->addWidget(&commands, 1);
+        const auto commandRow = [&](const QString& id) {
+            for (int row = 0; row < commands.count(); ++row) {
+                if (commands.item(row)->data(Qt::UserRole).toString() == id)
+                    return row;
+            }
+            return 0;
+        };
+        for (int row = 0; row < keys.rowCount(); ++row) {
+            const int number = row + 1;
+            keys.setItem(row, 0, new QTableWidgetItem(QStringLiteral("F%1").arg(number)));
+            keys.setItem(row, 1, new QTableWidgetItem(AlternateFunctionKey(number).toString(QKeySequence::NativeText)));
+            const auto id = settings_.value(FunctionKeyPath(number)).toString();
+            auto* assignment = new QTableWidgetItem(commands.item(commandRow(id))->text());
+            assignment->setData(Qt::UserRole, id);
+            keys.setItem(row, 2, assignment);
+        }
+        connect(&keys, &QTableWidget::currentCellChanged, &dialog, [&](int row) {
+            if (row < 0)
+                return;
+            const QSignalBlocker blocker(&commands);
+            commands.setCurrentRow(commandRow(keys.item(row, 2)->data(Qt::UserRole).toString()));
+        });
+        connect(&commands, &QListWidget::currentRowChanged, &dialog, [&](int row) {
+            if (row < 0 || keys.currentRow() < 0)
+                return;
+            auto* assignment = keys.item(keys.currentRow(), 2);
+            assignment->setText(commands.item(row)->text());
+            assignment->setData(Qt::UserRole, commands.item(row)->data(Qt::UserRole));
+        });
+
+        QCheckBox native(label("Also accept F1–F20 when sent to this app",
+                               "アプリに届いた F1〜F20 も使う"));
+        native.setChecked(settings_.value("functionKeys/alsoUseFKeys", false).toBool());
+        layout.addWidget(&native);
+        QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        buttons.button(QDialogButtonBox::Ok)->setText(label("OK", "設定"));
+        buttons.button(QDialogButtonBox::Cancel)->setText(label("Cancel", "キャンセル"));
+        layout.addWidget(&buttons);
+        connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        keys.setCurrentCell(0, 0);
+        if (dialog.exec() == QDialog::Accepted) {
+            for (int row = 0; row < keys.rowCount(); ++row)
+                settings_.setValue(FunctionKeyPath(row + 1), keys.item(row, 2)->data(Qt::UserRole));
+            settings_.setValue("functionKeys/alsoUseFKeys", native.isChecked());
+            ApplyFunctionKeys();
+        }
+    }
+
+    void ShowRectangle()
+    {
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Column Rectangle"));
+        QFormLayout layout(&dialog);
+        QSpinBox firstLine, lastLine, left, right;
+        for (auto* input : {&firstLine, &lastLine}) {
+            input->setRange(1, Current().LineCount());
+            input->setValue(Current().CurrentLine());
+        }
+        for (auto* input : {&left, &right})
+            input->setRange(1, 1000000);
+        QLineEdit replacement;
+        QLabel result;
+        layout.addRow(tr("First line"), &firstLine);
+        layout.addRow(tr("Last line"), &lastLine);
+        layout.addRow(tr("Start column"), &left);
+        layout.addRow(tr("End column (exclusive)"), &right);
+        layout.addRow(tr("Replacement text"), &replacement);
+        layout.addRow(&result);
+        QDialogButtonBox buttons(QDialogButtonBox::Close);
+        auto* select = buttons.addButton(tr("Select"), QDialogButtonBox::ActionRole);
+        auto* copy = buttons.addButton(tr("Copy"), QDialogButtonBox::ActionRole);
+        auto* apply = buttons.addButton(tr("Replace"), QDialogButtonBox::ActionRole);
+        auto* paste = buttons.addButton(tr("Paste"), QDialogButtonBox::ActionRole);
+        layout.addRow(&buttons);
+        const auto rectangle = [&] {
+            return Rectangle{std::min(firstLine.value(), lastLine.value()),
+                             std::max(firstLine.value(), lastLine.value()),
+                             std::min(left.value(), right.value()), std::max(left.value(), right.value())};
+        };
+        connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(select, &QPushButton::clicked, &dialog, [&] { Current().SelectRectangle(rectangle()); });
+        connect(copy, &QPushButton::clicked, &dialog, [&] {
+            QApplication::clipboard()->setText(Current().SelectRectangle(rectangle()));
+        });
+        connect(apply, &QPushButton::clicked, &dialog, [&] {
+            if (Current().EditRectangle(rectangle(), {replacement.text()}))
+                dialog.accept();
+        });
+        connect(paste, &QPushButton::clicked, &dialog, [&] {
+            auto text = QApplication::clipboard()->text();
+            text.replace(QStringLiteral("\r\n"), QStringLiteral("\n")).replace(u'\r', u'\n');
+            if (Current().EditRectangle(rectangle(), text.split(u'\n')))
+                dialog.accept();
+            else
+                result.setText(tr("Clipboard rows must match the rectangle, or contain one row."));
+        });
+        dialog.exec();
+        Current().setExtraSelections({});
+    }
+
+    bool RectangleSmokeTest()
+    {
+        Editor view;
+        view.setFont(QFont(QStringLiteral("Menlo"), 12));
+        view.insertPlainText(QStringLiteral("abc\nxy\nz"));
+        const Rectangle range{1, 3, 2, 3};
+        if (view.SelectRectangle(range) != QStringLiteral("b\ny\n") ||
+            !view.EditRectangle(range, {QStringLiteral("!")}) ||
+            view.toPlainText() != QStringLiteral("a!c\nx!\nz!"))
+            return FailFileTest("rectangle", {});
+        view.UndoEdit();
+        if (view.toPlainText() != QStringLiteral("abc\nxy\nz") ||
+            !view.EditRectangle({3, 3, 4, 4}, {QStringLiteral("!")}) ||
+            view.toPlainText() != QStringLiteral("abc\nxy\nz  !"))
+            return FailFileTest("rectangle undo and virtual space", {});
+        view.UndoEdit();
+        if (!view.EditRectangle({2, 2, 2, 3}, {QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("3")}, true) ||
+            view.toPlainText() != QStringLiteral("abc\nx1\nz2\n 3"))
+            return FailFileTest("rectangle paste extends through end of document", {});
+        Editor source;
+        source.insertPlainText(QStringLiteral("int value = 1; // comment"));
+        source.SetHighlight(true);
+        QApplication::processEvents();
+        SyntaxColors colors;
+        colors[Keyword] = QColor("#a12345");
+        colors[Number] = QColor("#123abc");
+        source.SetSyntaxColors(colors);
+        const auto formats = source.document()->firstBlock().layout()->formats();
+        if (formats.size() != 3 || formats[0].format.foreground().color() != colors[Keyword] ||
+            formats[1].format.foreground().color() != colors[Number] || source.toPlainText() !=
+            QStringLiteral("int value = 1; // comment"))
+            return FailFileTest("custom syntax highlighting", {});
+        return true;
+    }
+
+    bool SearchSmokeTest()
+    {
+        Editor view;
+        view.insertPlainText(QStringLiteral("桜 abc\nABC 桜"));
+        view.moveCursor(QTextCursor::Start);
+        if (!view.Find(QStringLiteral("abc"), false, Qt::CaseInsensitive) ||
+            view.textCursor().selectedText() != QStringLiteral("abc") ||
+            !view.Find(QStringLiteral("abc"), true, Qt::CaseInsensitive) ||
+            view.textCursor().selectedText() != QStringLiteral("ABC") ||
+            !view.ReplaceMatch(QStringLiteral("ABC"), QStringLiteral("木"), Qt::CaseSensitive) ||
+            view.ReplaceAll(QStringLiteral("桜"), QStringLiteral("春"), Qt::CaseSensitive) != 2 ||
+            view.toPlainText() != QStringLiteral("春 abc\n木 春"))
+            return FailFileTest("search or replace", {});
+        view.UndoEdit();
+        if (view.toPlainText() != QStringLiteral("桜 abc\n木 桜"))
+            return FailFileTest("undo replace all", {});
+        return true;
+    }
+
+    void ShowSearch()
+    {
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Find and Replace"));
+        QFormLayout layout(&dialog);
+        QLineEdit query;
+        QLineEdit replacement;
+        QCheckBox matchCase(tr("Match case"));
+        QLabel result;
+        layout.addRow(tr("Find"), &query);
+        layout.addRow(tr("Replace with"), &replacement);
+        layout.addRow(&matchCase);
+        layout.addRow(&result);
+        auto* buttons = new QHBoxLayout;
+        layout.addRow(buttons);
+        const auto sensitivity = [&] {
+            return matchCase.isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        };
+        auto* previous = new QPushButton(tr("Previous"), &dialog);
+        auto* next = new QPushButton(tr("Next"), &dialog);
+        auto* replace = new QPushButton(tr("Replace"), &dialog);
+        auto* replaceAll = new QPushButton(tr("Replace All"), &dialog);
+        for (auto* button : {previous, next, replace, replaceAll})
+            buttons->addWidget(button);
+        next->setDefault(true);
+        const auto find = [&](bool backwards) {
+            result.setText(Current().Find(query.text(), backwards, sensitivity()) ?
+                           tr("Match found") : tr("No match"));
+        };
+        connect(previous, &QPushButton::clicked, &dialog, [&] { find(true); });
+        connect(next, &QPushButton::clicked, &dialog, [&] { find(false); });
+        connect(replace, &QPushButton::clicked, &dialog, [&] {
+            result.setText(Current().ReplaceMatch(query.text(), replacement.text(), sensitivity()) ?
+                           tr("Replaced one match") : tr("No match"));
+        });
+        connect(replaceAll, &QPushButton::clicked, &dialog, [&] {
+            const auto count = Current().ReplaceAll(query.text(), replacement.text(), sensitivity());
+            result.setText(tr("Replaced %1 matches").arg(count));
+        });
+        dialog.exec();
+    }
+
+    void ShowGrep()
+    {
+        bool accepted = false;
+        const auto term = QInputDialog::getText(this, tr("Grep Folder"), tr("Find (case sensitive)"),
+                                                QLineEdit::Normal, {}, &accepted);
+        if (!accepted || term.isEmpty())
+            return;
+        const auto folder = QFileDialog::getExistingDirectory(this, tr("Grep Folder"));
+        if (folder.isEmpty())
+            return;
+        QString results;
+        qsizetype skipped = 0;
+        bool canceled = false;
+        {
+            QProgressDialog progress(tr("Searching files…"), tr("Cancel"), 0, 0, this);
+            progress.setWindowModality(Qt::WindowModal);
+            progress.show();
+            QDirIterator files(folder, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+            while (files.hasNext()) {
+                QApplication::processEvents();
+                if (progress.wasCanceled()) {
+                    canceled = true;
+                    break;
+                }
+                const auto path = files.next();
+                const auto text = ReadGrepText(path);
+                if (text)
+                    results += GrepLines(*text, path, term);
+                else
+                    ++skipped;
+            }
+        }
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Grep Results"));
+        dialog.resize(850, 550);
+        QVBoxLayout layout(&dialog);
+        QLabel status(canceled ? tr("Canceled. Partial results. Skipped files: %1").arg(skipped)
+                               : tr("Search finished. Skipped files: %1").arg(skipped));
+        QPlainTextEdit output;
+        output.setReadOnly(true);
+        output.setLineWrapMode(QPlainTextEdit::NoWrap);
+        output.setPlainText(results.isEmpty() ? tr("No match") : results);
+        layout.addWidget(&status);
+        layout.addWidget(&output);
+        dialog.exec();
+    }
+
+    bool EncodingSmokeTest()
+    {
+        const QTemporaryDir directory;
+        const auto path = directory.filePath("cp932.txt");
+        const QByteArray cp932("\x81\x60\x87\x40\xfa\x40\r\n", 8);
+        QFile fixture(path);
+        if (!directory.isValid() || !fixture.open(QIODevice::WriteOnly) ||
+            fixture.write(cp932) != cp932.size())
+            return false;
+        fixture.close();
+
+        const auto grepText = ReadGrepText(path);
+        if (!grepText || !GrepLines(*grepText, path, QStringLiteral("①"))
+                             .endsWith(QStringLiteral(":1: ～①ⅰ\n")) ||
+            GrepLines(u"a\r\n桜\r桜", QStringLiteral("f"), QStringLiteral("桜")) !=
+                QStringLiteral("f:2: 桜\nf:3: 桜\n"))
+            return FailFileTest("mixed-encoding grep and line numbering", {});
+        Editor view;
+        QString error;
+        if (view.Load(path, error) || !view.Load(path, error, Encoding::Cp932) ||
+            view.toPlainText() != QStringLiteral("～①ⅰ\n") || !view.Save(path, error))
+            return FailFileTest("CP932 load and unchanged save", error);
+        view.moveCursor(QTextCursor::End);
+        view.insertPlainText(QStringLiteral("桜"));
+        if (!view.Save(path, error))
+            return FailFileTest("CP932 Japanese edit", error);
+        QFile saved(path);
+        if (!saved.open(QIODevice::ReadOnly) || !saved.readAll().endsWith("\r\n\x8d\xf7"))
+            return FailFileTest("CP932 saved bytes", saved.errorString());
+        saved.close();
+        view.insertPlainText(QStringLiteral("🌸"));
+        const auto rejected = directory.filePath("unrepresentable.txt");
+        if (view.Save(rejected, error) || QFileInfo::exists(rejected) || !view.Modified() ||
+            !view.Save(directory.filePath("utf8.txt"), error, Encoding::Utf8))
+            return FailFileTest("CP932 lossless validation and UTF-8 save", error);
+        if (view.ChangeEncoding(Encoding::Cp932, error) || view.FileEncoding() != Encoding::Utf8)
+            return FailFileTest("unrepresentable text prevents changing the save encoding", error);
+
+        Editor converted;
+        if (!converted.Load(path, error, Encoding::Cp932))
+            return FailFileTest("load for changing save encoding", error);
+        converted.moveCursor(QTextCursor::End);
+        converted.insertPlainText(QStringLiteral("春"));
+        const auto before = converted.textCursor().position();
+        const auto edited = converted.toPlainText();
+        if (!converted.ChangeEncoding(Encoding::Utf8, error) || converted.toPlainText() != edited ||
+            converted.textCursor().position() != before || !converted.Modified() ||
+            converted.DiskEncoding() != Encoding::Cp932)
+            return FailFileTest("change save encoding keeps text, cursor and disk encoding", error);
+        QFile original(path);
+        if (!original.open(QIODevice::ReadOnly) || !original.readAll().endsWith("\x8d\xf7"))
+            return FailFileTest("encoding selection does not write the file", original.errorString());
+        original.close();
+        converted.UndoEdit();
+        if (!converted.Modified() || !converted.ChangeEncoding(Encoding::Cp932, error) || converted.Modified())
+            return FailFileTest("encoding-only changes and reverting to original encoding", error);
+        converted.RedoEdit();
+        if (!converted.ChangeEncoding(Encoding::Utf8, error) || !converted.Save(path, error) ||
+            converted.Modified() || converted.DiskEncoding() != Encoding::Utf8)
+            return FailFileTest("save encoding conversion", error);
+        Editor reopened;
+        if (!reopened.Load(path, error) || reopened.toPlainText() != edited)
+            return FailFileTest("reopen converted UTF-8", error);
+        return true;
+    }
+
+    bool FailFileTest(const char* step, const QString& error)
+    {
+        qWarning() << "File smoke test failed at" << step << error;
+        return false;
+    }
+
+    bool FileSmokeTest()
+    {
+        QString error;
+        const QTemporaryDir temporary;
+        if (!temporary.isValid())
+            return FailFileTest("temporary directory", error);
+        const auto path = temporary.filePath("桜.txt");
+        const auto copy = temporary.filePath("copy.txt");
+        const QByteArray original = QByteArray("\xef\xbb\xbf") + QStringLiteral("桜\r\n🌸").toUtf8();
+        const auto write = [](const QString& path, const QByteArray& bytes) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.flush();
+        };
+        const auto read = [](const QString& path) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+
+        Editor view;
+        if (!write(path, original) || !view.Load(path, error) || view.Modified() ||
+            view.toPlainText() != QStringLiteral("桜\n🌸"))
+            return FailFileTest("UTF-8 BOM and CRLF load", error);
+        view.moveCursor(QTextCursor::End);
+        view.insertPlainText(QStringLiteral("\nend"));
+        if (!view.Modified() || !view.Save(path, error) || view.Modified() ||
+            read(path) != original + "\r\nend")
+            return FailFileTest("CRLF save", error);
+        view.UndoEdit();
+        if (!view.Modified())
+            return FailFileTest("undo modified flag", error);
+        view.RedoEdit();
+        if (view.Modified())
+            return FailFileTest("redo saved flag", error);
+        view.moveCursor(QTextCursor::End);
+        view.insertPlainText(QStringLiteral("!"));
+
+        if (view.Save(temporary.path(), error) || !view.Modified() || view.Path() != path ||
+            read(path) != original + "\r\nend")
+            return FailFileTest("failed save", error);
+        if (!write(path, "external") || view.Save(path, error) || !view.Modified() ||
+            read(path) != "external" || !view.Save(copy, error) || view.Modified() ||
+            view.Path() != copy || !read(copy).contains("\r\nend!"))
+            return FailFileTest("external change and Save As", error);
+
+        const auto invalid = temporary.filePath("invalid.txt");
+        if (!write(invalid, QByteArray("a\xf0", 2)) || view.Load(invalid, error) ||
+            view.Path() != copy)
+            return FailFileTest("invalid UTF-8", error);
+        if (!write(invalid, "a\r\nb\n") || view.Load(invalid, error))
+            return FailFileTest("mixed EOL", error);
+
+        return MeasureFile(temporary.filePath("many-lines.txt"),
+                           (QByteArray(79, 'a') + '\n').repeated(131072)) &&
+               MeasureFile(temporary.filePath("long-line.txt"), QByteArray(1024 * 1024, 'a'));
+    }
+
+    bool MeasureFile(const QString& path, const QByteArray& input)
+    {
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write(input) != input.size() || !file.flush())
+            return false;
+        file.close();
+        Editor view;
+        view.resize(900, 620);
+        QString error;
+        QElapsedTimer timer;
+        timer.start();
+        if (!view.Load(path, error))
+            return false;
+        view.show();
+        QApplication::processEvents();
+        const auto openMs = timer.restart();
+        view.insertPlainText(QStringLiteral("x"));
+        QApplication::processEvents();
+        const auto editMs = timer.restart();
+        if (!view.Save(path, error))
+            return false;
+        const auto saveMs = timer.elapsed();
+        qInfo("%lld bytes: open and paint %lld ms, insert and paint %lld ms, save %lld ms",
+              static_cast<long long>(input.size()), static_cast<long long>(openMs),
+              static_cast<long long>(editMs), static_cast<long long>(saveMs));
+        return QFileInfo(path).size() == input.size() + 1;
+    }
+
+    void CloseTab(int index)
+    {
+        auto* view = static_cast<Editor*>(tabs_->widget(index));
+        if (!view || !ConfirmClose(*view))
+            return;
+        tabs_->removeTab(index);
+        view->deleteLater();
+        if (!tabs_->count())
+            NewTab();
+    }
+
+    void NewTab()
+    {
+        AddTab(new Editor, tr("Untitled %1").arg(nextTab_++));
+    }
+
+    void AddTab(Editor* view, const QString& untitled = {})
+    {
+        ApplyEditorMetrics(*view);
+        view->SetLineNumbers(lineNumbersAction_->isChecked());
+        view->SetWrap(wrapAction_->isChecked());
+        view->SetRectangleMode(rectangleAction_->isChecked());
+        view->SetSyntaxColors(ReadSyntaxColors());
+        view->SetHighlight(syntaxAction_->isChecked());
+        const int index = tabs_->addTab(view, {});
+        auto updateTitle = [this, view, untitled] {
+            const int tab = tabs_->indexOf(view);
+            if (tab < 0)
+                return;
+            auto title = view->Path().isEmpty() ? untitled : QFileInfo(view->Path()).fileName();
+            if (view->Modified())
+                title += QLatin1Char('*');
+            tabs_->setTabText(tab, title);
+            tabs_->setTabIcon(tab, style()->standardIcon(QStyle::SP_FileIcon));
+            tabs_->setTabToolTip(tab, view->Path());
+        };
+        connect(view->document(), &QTextDocument::modificationChanged, this, updateTitle);
+        connect(view, &QWidget::windowTitleChanged, this, updateTitle);
+        updateTitle();
+        tabs_->setCurrentIndex(index);
+        view->setFocus();
+    }
+
+    static constexpr int recentLimit_ = 12;
+
+    struct RecentFile {
+        QString path;
+        Encoding encoding;
+    };
+
+    void BuildRecentMenu(QMenu* file)
+    {
+        if (persistRecent_) {
+            for (const auto& item : settings_.value("files/recent").toList()) {
+                const auto record = item.toMap();
+                const auto path = record.value("path").toString();
+                if (!path.isEmpty() && recentFiles_.size() < recentLimit_) {
+                    recentFiles_.append({path, record.value("cp932").toBool() ? Encoding::Cp932 : Encoding::Utf8});
+                }
+            }
+        }
+        auto* menu = file->addMenu(tr("Recently Opened Files"));
+        recentEmpty_ = menu->addAction(QString());
+        recentEmpty_->setEnabled(false);
+        for (int i = 0; i < recentLimit_; ++i) {
+            recentActions_.at(i) = menu->addAction(QString(), this, [this, i] { OpenRecent(i); });
+        }
+        menu->addSeparator();
+        recentClear_ = menu->addAction(QString(), this, [this] {
+            recentFiles_.clear();
+            SaveRecentFiles();
+        });
+    }
+
+    void RefreshRecentMenu(bool japanese)
+    {
+        recentEmpty_->setText(japanese ? QStringLiteral("履歴はありません") : QStringLiteral("No recent files"));
+        recentEmpty_->setVisible(recentFiles_.isEmpty());
+        recentClear_->setText(japanese ? QStringLiteral("履歴を消去") : QStringLiteral("Clear History"));
+        recentClear_->setEnabled(!recentFiles_.isEmpty());
+        for (int i = 0; i < recentLimit_; ++i) {
+            auto* entry = recentActions_.at(i);
+            entry->setVisible(i < recentFiles_.size());
+            if (i >= recentFiles_.size())
+                continue;
+            const auto& recent = recentFiles_.at(i);
+            const QFileInfo info(recent.path);
+            const auto encoding = recent.encoding == Encoding::Cp932 ? QStringLiteral("CP932") : QStringLiteral("UTF-8");
+            auto title = QStringLiteral("%1  [%2]  —  %3").arg(info.fileName(), encoding, info.path());
+            entry->setText(title.replace(u'&', QStringLiteral("&&")));
+            entry->setToolTip(recent.path);
+        }
+    }
+
+    void SaveRecentFiles()
+    {
+        if (persistRecent_) {
+            QVariantList records;
+            for (const auto& item : recentFiles_)
+                records.append(QVariantMap{{"path", item.path}, {"cp932", item.encoding == Encoding::Cp932}});
+            settings_.setValue("files/recent", records);
+        }
+        RefreshRecentMenu(settings_.value("view/language", "ja") == QStringLiteral("ja"));
+    }
+
+    void RememberRecentFile(const QString& path, Encoding encoding)
+    {
+        const QFileInfo info(path);
+        recentFiles_.removeIf([&](const RecentFile& item) {
+            return info.absoluteFilePath() == item.path || info == QFileInfo(item.path);
+        });
+        recentFiles_.prepend({info.absoluteFilePath(), encoding});
+        if (recentFiles_.size() > recentLimit_)
+            recentFiles_.removeLast();
+        SaveRecentFiles();
+    }
+
+    void OpenRecent(int index)
+    {
+        if (index >= recentFiles_.size())
+            return;
+        const auto item = recentFiles_.at(index);
+        if (!QFileInfo::exists(item.path)) {
+            recentFiles_.removeAt(index);
+            SaveRecentFiles();
+            const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+            QMessageBox::information(this, japanese ? QStringLiteral("ファイルが見つかりません") :
+                                                       QStringLiteral("File Not Found"), item.path);
+            return;
+        }
+        OpenFile(item.path, item.encoding);
+    }
+
+    bool RecentFilesSmokeTest()
+    {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("桜.txt");
+        QFile file(path);
+        if (!dir.isValid() || !file.open(QIODevice::WriteOnly) ||
+            file.write("\x8d\xf7", 2) != 2)
+            return FailFileTest("recent CP932 file fixture", file.errorString());
+        file.close();
+        const auto path2 = dir.filePath("plain.txt");
+        QFile plain(path2);
+        if (!plain.open(QIODevice::WriteOnly) || plain.write("test") != 4)
+            return FailFileTest("recent UTF-8 file fixture", plain.errorString());
+        plain.close();
+        if (!OpenFile(path, Encoding::Cp932) || !OpenFile(path2, Encoding::Utf8) ||
+            !OpenFile(path, Encoding::Cp932) || recentFiles_.size() != 2 ||
+            recentFiles_.front().path != path || !recentActions_[0]->text().contains(QStringLiteral("CP932")))
+            return FailFileTest("recent order, deduplication and encoding", {});
+        CloseTab(tabs_->currentIndex());
+        recentActions_[0]->trigger();
+        if (Current().Path() != path || Current().toPlainText() != QStringLiteral("桜"))
+            return FailFileTest("reopening from the recent menu as CP932", {});
+        CloseTab(tabs_->currentIndex());
+        recentClear_->trigger();
+        return recentFiles_.isEmpty() && !recentActions_[0]->isVisible() && recentEmpty_->isVisible();
+    }
+
+    void ChooseFile(Encoding encoding)
+    {
+        const auto path = QFileDialog::getOpenFileName(this, tr("Open Text File"));
+        if (!path.isEmpty())
+            OpenFile(path, encoding);
+    }
+
+    bool OpenFile(const QString& path, Encoding encoding)
+    {
+        for (int i = 0; i < tabs_->count(); ++i) {
+            const auto& openPath = static_cast<Editor*>(tabs_->widget(i))->Path();
+            if (!openPath.isEmpty() && QFileInfo(openPath) == QFileInfo(path)) {
+                tabs_->setCurrentIndex(i);
+                auto& current = Current();
+                if (current.DiskEncoding() != encoding) {
+                    if (!ConfirmClose(current))
+                        return false;
+                    QString error;
+                    if (!current.Load(path, error, encoding)) {
+                        QMessageBox::warning(this, tr("Could Not Reopen File"), error);
+                        return false;
+                    }
+                }
+                UpdateEncodingChecks();
+                RememberRecentFile(path, current.DiskEncoding());
+                return true;
+            }
+        }
+        auto view = std::make_unique<Editor>();
+        QString error;
+        if (!view->Load(path, error, encoding)) {
+            QMessageBox::warning(this, tr("Could Not Open File"), error);
+            return false;
+        }
+        AddTab(view.release());
+        RememberRecentFile(path, encoding);
+        return true;
+    }
+
+    bool Save(Editor& view, bool choosePath = false, std::optional<Encoding> encoding = {})
+    {
+        auto path = view.Path();
+        if (choosePath || path.isEmpty())
+            path = QFileDialog::getSaveFileName(this, tr("Save Text File"), path);
+        if (path.isEmpty())
+            return false;
+        for (int i = 0; i < tabs_->count(); ++i) {
+            const auto* other = static_cast<Editor*>(tabs_->widget(i));
+            if (other != &view && !other->Path().isEmpty() &&
+                QFileInfo(other->Path()) == QFileInfo(path)) {
+                QMessageBox::warning(this, tr("Could Not Save File"), tr("That file is open in another tab."));
+                return false;
+            }
+        }
+        QString error;
+        if (!view.Save(path, error, encoding)) {
+            QMessageBox::warning(this, tr("Could Not Save File"), error);
+            return false;
+        }
+        view.setWindowTitle(path);
+        UpdateEncodingChecks();
+        RememberRecentFile(path, view.DiskEncoding());
+        return true;
+    }
+
+    void UpdateEncodingChecks()
+    {
+        if (tabs_->currentWidget()) {
+            const auto encoding = Current().FileEncoding();
+            utf8EncodingAction_->setChecked(encoding == Encoding::Utf8);
+            cp932EncodingAction_->setChecked(encoding == Encoding::Cp932);
+        }
+    }
+
+    void ChooseSaveEncoding(Encoding encoding)
+    {
+        QString error;
+        if (!Current().ChangeEncoding(encoding, error)) {
+            const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+            QMessageBox::warning(this, japanese ? QStringLiteral("文字コードを変更できません") :
+                                                  QStringLiteral("Could Not Change Encoding"),
+                                 japanese && encoding == Encoding::Cp932
+                                    ? QStringLiteral("編集中の内容に、CP932で保存できない文字が含まれています。")
+                                    : error);
+        }
+        UpdateEncodingChecks();
+    }
+
+    bool ConfirmClose(Editor& view)
+    {
+        if (!view.Modified())
+            return true;
+        const auto choice = QMessageBox::question(
+            this, tr("Unsaved Changes"), tr("Save changes to this tab?"),
+            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+        return choice == QMessageBox::Discard || (choice == QMessageBox::Save && Save(view));
+    }
+
+    Editor& Current() { return *static_cast<Editor*>(tabs_->currentWidget()); }
+
+    QSettings settings_{"SakuraEditorCross", "SakuraEditorCross"};
+    bool persistRecent_;
+    QList<RecentFile> recentFiles_;
+    QAction* utf8EncodingAction_ = nullptr;
+    QAction* cp932EncodingAction_ = nullptr;
+    QAction* recentEmpty_ = nullptr;
+    QAction* recentClear_ = nullptr;
+    std::array<QAction*, recentLimit_> recentActions_{};
+    QList<Command> commands_;
+    std::array<QAction*, 20> alternateActions_{};
+    QAction* lineNumbersAction_ = nullptr;
+    QAction* wrapAction_ = nullptr;
+    QAction* rectangleAction_ = nullptr;
+    QAction* syntaxAction_ = nullptr;
+    QHash<QString, QAction*> languageActions_;
+#ifdef Q_OS_MAC
+    std::unique_ptr<QMenuBar> nativeMenu_;
+#endif
+    QTabWidget* tabs_ = new QTabWidget;
+    int nextTab_ = 1;
+};
+} // namespace
+
+int main(int argc, char** argv)
+{
+    QApplication app(argc, argv);
+    app.setApplicationName(QStringLiteral("Sakura Editor Cross"));
+    const bool smokeTest = app.arguments().contains(QStringLiteral("--smoke-test"));
+    Window window(!smokeTest);
+#ifdef Q_OS_MAC
+    auto physicalKeys = CreateMacFunctionKeyFilter([&window](int slot) {
+        return window.TriggerFunctionSlot(slot);
+    });
+    app.installNativeEventFilter(physicalKeys.get());
+#endif
+    window.show();
+    if (smokeTest) {
+        QTimer::singleShot(0, &window, [&] {
+            const bool passed = window.SmokeTest();
+            qInfo(passed ? "GUI smoke test passed" : "GUI smoke test failed");
+            app.exit(passed ? 0 : 1);
+        });
+    }
+    return app.exec();
+}

@@ -1,0 +1,32 @@
+cmake_minimum_required(VERSION 3.20)
+project(SakuraEditorCross LANGUAGES CXX)
+
+add_library(sakura_core core/document.cpp)
+target_include_directories(sakura_core PUBLIC core)
+target_compile_features(sakura_core PUBLIC cxx_std_20)
+set_target_properties(sakura_core PROPERTIES CXX_EXTENSIONS OFF)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(document_test tests/document_test.cpp)
+  target_link_libraries(document_test PRIVATE sakura_core)
+  add_test(NAME document_test COMMAND document_test)
+endif()
+
+option(SAKURA_BUILD_GUI "Build the Qt Widgets app" OFF)
+if(SAKURA_BUILD_GUI)
+  find_package(Qt6 REQUIRED COMPONENTS Widgets)
+  find_package(Iconv REQUIRED)
+  add_executable(sakura_cross MACOSX_BUNDLE app/main.cpp)
+  target_link_libraries(sakura_cross PRIVATE sakura_core Qt6::Widgets Iconv::Iconv)
+  if(APPLE)
+    enable_language(OBJCXX)
+    target_sources(sakura_cross PRIVATE app/mac_function_keys.mm app/mac_writing_tools.mm)
+    set_source_files_properties(app/mac_writing_tools.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(sakura_cross PRIVATE "-framework AppKit")
+    set_target_properties(sakura_cross PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+  endif()
+  set_target_properties(sakura_cross PROPERTIES
+    OUTPUT_NAME "Sakura Editor Cross"
+    MACOSX_BUNDLE_GUI_IDENTIFIER "org.sakura-editor-cross.app")
+endif()
