@@ -148,3 +148,7 @@ macOSの **絵文字と記号** と **文章作成ツール（Writing Tools）**
 Grep結果タブでは、結果行のReturnキーまたはダブルクリックで元ファイルを該当行に開けます。すでに開いているファイルはそのタブへ移動します。結果テキストを編集すると、そのタブのジャンプ情報は解除されます。Returnによる移動は上流の [CEditView_Cmdgrep.cpp](https://github.com/sakura-editor/sakura/blob/bafb739aff8858ca131d2e5f29f365b764249168/sakura_core/view/CEditView_Cmdgrep.cpp) を参照しています。
 
 矩形編集は上流の [CNativeW::GetKetaOfChar](https://github.com/sakura-editor/sakura/blob/bafb739aff8858ca131d2e5f29f365b764249168/sakura_core/mem/CNativeW.cpp#L266) と [CLayoutMgr::LayoutToLogicEx](https://github.com/sakura-editor/sakura/blob/bafb739aff8858ca131d2e5f29f365b764249168/sakura_core/doc/layout/CLayoutMgr.cpp#L932) を参考に、半角カナを1桁、補助平面の文字を2桁として扱い、タブや全角文字の途中を境界にしたときは直前の文字境界を使用します。結合文字も1つの書記素として扱います。フォント依存の幅や折り返し時の表示行単位の操作には、上流との違いが残ります。
+
+検索と置換のダイアログでは「正規表現」と「先頭（末尾）から再検索」を切り替えられます。F3／Shift＋F3にも最後に使用した条件を適用します。「検索開始位置へ戻る」で検索開始時のカーソル位置に移動できます。正規表現置換では $1 などの番号付きキャプチャと、\n、\r\n、\t の指定を使えます。Grepにも正規表現と大小文字のオプションがあり、1行ずつ一致を判定します。
+
+正規表現はQtのQRegularExpressionを使っています。上流のbregonig固有の構文の完全な互換性、およびGrep置換は今後の課題です。

@@ -143,8 +143,55 @@ QString GrepDisplayLine(QString text)
         .replace(QChar::LineSeparator, QStringLiteral("\\u2028"));
 }
 
+QRegularExpression CompileSearchExpression(const QString& pattern, Qt::CaseSensitivity sensitivity)
+{
+    QRegularExpression::PatternOptions options =
+        QRegularExpression::MultilineOption | QRegularExpression::UseUnicodePropertiesOption;
+    if (sensitivity == Qt::CaseInsensitive)
+        options |= QRegularExpression::CaseInsensitiveOption;
+    return QRegularExpression(pattern, options);
+}
+
+QString ExpandSearchReplacement(QStringView replacement, const QRegularExpressionMatch& match)
+{
+    QString text;
+    for (qsizetype i = 0; i < replacement.size(); ++i) {
+        const auto token = replacement[i];
+        if (token == u'$' && i + 1 < replacement.size() && replacement[i + 1].isDigit()) {
+            const auto start = i + 1;
+            while (i + 1 < replacement.size() && replacement[i + 1].unicode() >= '0' &&
+                   replacement[i + 1].unicode() <= '9')
+                ++i;
+            if (i >= start) {
+                bool valid = false;
+                const auto group = replacement.sliced(start, i - start + 1).toInt(&valid);
+                if (valid && group <= match.lastCapturedIndex())
+                    text += match.captured(group);
+                continue;
+            }
+        } else if (token == u'\\' && i + 1 < replacement.size()) {
+            const auto next = replacement[i + 1];
+            if (next == u'r' || next == u'n') {
+                ++i;
+                if (next == u'r' && replacement.sliced(i + 1).startsWith(u"\\n"))
+                    i += 2;
+                text += u'\n';
+                continue;
+            }
+            if (next == u't' || next == u'\\' || next == u'$') {
+                ++i;
+                text += next == u't' ? QChar(u'\t') : next;
+                continue;
+            }
+        }
+        text += token;
+    }
+    return text;
+}
+
 QString GrepLines(QStringView text, const QString& path, const QString& term,
-                  QList<GrepHit>* hits = nullptr, Encoding encoding = Encoding::Utf8)
+                  QList<GrepHit>* hits = nullptr, Encoding encoding = Encoding::Utf8,
+                  const QRegularExpression* expression = nullptr, Qt::CaseSensitivity sensitivity = Qt::CaseSensitive)
 {
     QString results;
     qsizetype start = 0;
@@ -154,7 +201,7 @@ QString GrepLines(QStringView text, const QString& path, const QString& term,
         while (end < text.size() && text[end] != u'\r' && text[end] != u'\n')
             ++end;
         const auto line = text.sliced(start, end - start);
-        if (line.contains(term, Qt::CaseSensitive)) {
+        if (expression ? expression->matchView(line).hasMatch() : line.contains(term, sensitivity)) {
             if (hits)
                 hits->append({path, lineNumber, encoding});
             results += GrepDisplayLine(path) + QLatin1Char(':') + QString::number(lineNumber) + QStringLiteral(": ");
@@ -274,6 +321,7 @@ public:
             try {
                 if (model_.Replace(offset, removed, inserted)) {
                     grepNavigation_ = {};
+                    zeroSearchPosition_ = -1;
                     if (recordingOrigin_)
                         recording_.edits.push_back({offset - *recordingOrigin_, static_cast<std::size_t>(removed), inserted});
                 }
@@ -540,7 +588,7 @@ public:
         return QStringLiteral("LF");
     }
 
-    bool Find(const QString& term, bool backwards, Qt::CaseSensitivity sensitivity)
+    bool Find(const QString& term, bool backwards, Qt::CaseSensitivity sensitivity, bool wrap = true)
     {
         if (term.isEmpty())
             return false;
@@ -550,7 +598,7 @@ public:
         if (sensitivity == Qt::CaseSensitive)
             flags |= QTextDocument::FindCaseSensitively;
         auto match = document()->find(term, textCursor(), flags);
-        if (match.isNull())
+        if (match.isNull() && wrap)
             match = document()->find(term, backwards ? document()->characterCount() - 1 : 0, flags);
         if (match.isNull())
             return false;
@@ -558,13 +606,13 @@ public:
         return true;
     }
 
-    bool ReplaceMatch(const QString& term, const QString& replacement, Qt::CaseSensitivity sensitivity)
+    bool ReplaceMatch(const QString& term, const QString& replacement, Qt::CaseSensitivity sensitivity, bool wrap = true)
     {
         if (term.isEmpty())
             return false;
         auto cursor = textCursor();
         if (!cursor.hasSelection() || cursor.selectedText().compare(term, sensitivity) != 0) {
-            if (!Find(term, false, sensitivity))
+            if (!Find(term, false, sensitivity, wrap))
                 return false;
             cursor = textCursor();
         }
@@ -600,6 +648,124 @@ public:
         return count;
     }
 
+    void MarkSearchStart()
+    {
+        searchStart_ = textCursor().position();
+    }
+
+    void ReturnToSearchStart()
+    {
+        if (!searchStart_)
+            return;
+        auto cursor = textCursor();
+        const auto text = model_.Text();
+        auto position = std::min(static_cast<std::size_t>(*searchStart_), text.size());
+        if (position < text.size() && QChar::isLowSurrogate(text[position]))
+            --position;
+        cursor.setPosition(static_cast<int>(position));
+        setTextCursor(cursor);
+        ensureCursorVisible();
+    }
+
+    bool FindRegex(const QRegularExpression& expression, bool backwards, bool wrap)
+    {
+        if (!expression.isValid() || expression.pattern().isEmpty())
+            return false;
+        const QString text = SearchText();
+        const auto cursor = textCursor();
+        const auto anchor = backwards ? cursor.selectionStart() : cursor.selectionEnd();
+        const bool repeatedZero = !cursor.hasSelection() && zeroSearchPosition_ == anchor &&
+            zeroSearchExpression_ == expression;
+        QRegularExpressionMatch found;
+        if (backwards) {
+            auto matches = expression.globalMatch(text);
+            QRegularExpressionMatch last;
+            while (matches.hasNext()) {
+                const auto match = matches.next();
+                last = match;
+                if (match.capturedEnd() <= anchor &&
+                    !(repeatedZero && match.capturedStart() == anchor && match.capturedEnd() == anchor))
+                    found = match;
+                else if (found.hasMatch() || !wrap)
+                    break;
+            }
+            if (!found.hasMatch() && wrap)
+                found = last;
+        } else {
+            auto matches = expression.globalMatch(text, anchor);
+            while (matches.hasNext()) {
+                const auto match = matches.next();
+                if (!repeatedZero || match.capturedStart() != anchor || match.capturedEnd() != anchor) {
+                    found = match;
+                    break;
+                }
+            }
+            if (!found.hasMatch() && wrap)
+                found = expression.match(text);
+        }
+        if (!found.hasMatch())
+            return false;
+        auto selection = textCursor();
+        selection.setPosition(static_cast<int>(found.capturedStart()));
+        selection.setPosition(static_cast<int>(found.capturedEnd()), QTextCursor::KeepAnchor);
+        setTextCursor(selection);
+        zeroSearchPosition_ = selection.hasSelection() ? -1 : selection.position();
+        zeroSearchExpression_ = expression;
+        return true;
+    }
+
+    bool ReplaceRegexMatch(const QRegularExpression& expression, const QString& replacement, bool wrap)
+    {
+        if (!expression.isValid() || expression.pattern().isEmpty())
+            return false;
+        auto cursor = textCursor();
+        const auto text = SearchText();
+        const auto atCursor = [&] {
+            return expression.match(text, cursor.selectionStart(), QRegularExpression::NormalMatch,
+                                    QRegularExpression::AnchorAtOffsetMatchOption);
+        };
+        auto match = atCursor();
+        if (!match.hasMatch() || match.capturedEnd() != cursor.selectionEnd()) {
+            if (!FindRegex(expression, false, wrap))
+                return false;
+            cursor = textCursor();
+            match = atCursor();
+        }
+        cursor.insertText(ExpandSearchReplacement(replacement, match));
+        setTextCursor(cursor);
+        return true;
+    }
+
+    qsizetype ReplaceRegexAll(const QRegularExpression& expression, const QString& replacement)
+    {
+        if (!expression.isValid() || expression.pattern().isEmpty())
+            return 0;
+        const auto text = SearchText();
+        auto matches = expression.globalMatch(text);
+        if (!matches.hasNext())
+            return 0;
+        auto match = matches.next();
+        const auto first = match.capturedStart();
+        auto end = first;
+        qsizetype count = 0;
+        QString updated;
+        for (;;) {
+            updated += QStringView(text).sliced(end, match.capturedStart() - end);
+            updated += ExpandSearchReplacement(replacement, match);
+            end = match.capturedEnd();
+            ++count;
+            if (!matches.hasNext())
+                break;
+            match = matches.next();
+        }
+        QTextCursor range(document());
+        range.setPosition(static_cast<int>(first));
+        range.setPosition(static_cast<int>(end), QTextCursor::KeepAnchor);
+        range.insertText(updated);
+        setTextCursor(range);
+        return count;
+    }
+
     bool Modified() const { return model_.Modified() || encoding_ != savedEncoding_; }
     const QString& Path() const { return path_; }
     Encoding FileEncoding() const { return encoding_; }
@@ -608,6 +774,7 @@ public:
     void SetGeneratedText(const QString& text)
     {
         ClearMouseRectangle();
+        searchStart_ = {};
         model_ = sakura::Document(text.toStdU16String());
         RestoreModel();
         moveCursor(QTextCursor::Start);
@@ -684,6 +851,7 @@ public:
             text.replace(u'\r', u'\n');
 
         ClearMouseRectangle();
+        searchStart_ = {};
         model_ = sakura::Document(text.toStdU16String());
         path_ = path;
         savedBytes_ = std::move(bytes);
@@ -882,6 +1050,12 @@ protected:
     }
 
 private:
+    QString SearchText() const
+    {
+        const auto text = model_.Text();
+        return QString::fromUtf16(text.data(), static_cast<qsizetype>(text.size()));
+    }
+
     std::optional<QByteArray> Serialize(Encoding encoding, QString& error) const
     {
         const auto text = model_.Text();
@@ -1032,6 +1206,7 @@ private:
     void RestoreModel()
     {
         grepNavigation_ = {};
+        zeroSearchPosition_ = -1;
         const auto position = textCursor().position();
         {
             const QScopedValueRollback restoring(restoring_, true);
@@ -1047,6 +1222,9 @@ private:
     LineNumberArea gutter_{this, [this](const QRect& rect) { PaintGutter(rect); }};
     sakura::Document model_;
     std::function<bool(int)> grepNavigation_;
+    std::optional<int> searchStart_;
+    int zeroSearchPosition_ = -1;
+    QRegularExpression zeroSearchExpression_;
     std::optional<int> recordingOrigin_;
     sakura::EditMacro recording_;
     bool rectangleMode_ = false;
@@ -1162,6 +1340,8 @@ public:
             QKeySequence(Qt::SHIFT | Qt::Key_F3), this, [this] { RepeatSearch(true); }));
         Register("replace", search->addAction(tr("&Replace…"), QKeySequence(Qt::CTRL | Qt::Key_R),
                                              this, [this] { ShowSearch(true); }));
+        Register("returnSearchStart", search->addAction(tr("Return to Search Start"),
+            QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F3), this, [this] { Current().ReturnToSearchStart(); }));
         search->addSeparator();
         Register("grep", search->addAction(tr("&Grep…"), QKeySequence(Qt::CTRL | Qt::Key_G),
                                           this, &Window::ShowGrep));
@@ -1698,7 +1878,7 @@ private:
             {"&Paste","貼り付け"},{"Mouse Rectangle Selection","マウスで矩形選択"},
             {"Rectangle by Line and Column…","矩形範囲を数値で指定…"},
             {"&Find…","検索…"},{"Find &Next","次を検索"},{"Find &Previous","前を検索"},
-            {"&Replace…","置換…"},{"Go to &Line…","指定行へジャンプ…"},{"&Grep…","Grep…"},
+            {"&Replace…","置換…"},{"Return to Search Start","検索開始位置へ戻る"},{"Go to &Line…","指定行へジャンプ…"},{"&Grep…","Grep…"},
             {"Show Toolbar","ツールバーを表示"},{"Show Status Bar","ステータスバーを表示"},
             {"Show &Line Numbers","行番号を表示"},{"Wrap Long Lines","長い行を折り返す"},
             {"C++ Syntax Highlighting","C++構文を色分け"},{"Configure Function Keys…","ファンクションキー設定…"},
@@ -2225,6 +2405,37 @@ private:
         view.UndoEdit();
         if (view.toPlainText() != QStringLiteral("桜 abc\n木 桜"))
             return FailFileTest("undo replace all", {});
+        view.SetGeneratedText(QStringLiteral("項目 123\n項目 456"));
+        view.MarkSearchStart();
+        const auto expression = CompileSearchExpression(QStringLiteral(R"(^項目 (\d+)$)"), Qt::CaseSensitive);
+        if (!view.FindRegex(expression, false, false) || !view.FindRegex(expression, false, false) ||
+            view.CurrentLine() != 2 || view.FindRegex(expression, false, false) ||
+            !view.FindRegex(expression, false, true) || view.CurrentLine() != 1)
+            return FailFileTest("regex find and wrap options", {});
+        if (!view.ReplaceRegexMatch(expression, QStringLiteral("[$1]"), false) ||
+            view.toPlainText() != QStringLiteral("[123]\n項目 456"))
+            return FailFileTest("regex replacement capture", {});
+        view.UndoEdit();
+        if (view.ReplaceRegexAll(expression, QStringLiteral("[$1]")) != 2 ||
+            view.toPlainText() != QStringLiteral("[123]\n[456]"))
+            return FailFileTest("regex replace all captures", {});
+        view.UndoEdit();
+        if (view.toPlainText() != QStringLiteral("項目 123\n項目 456"))
+            return FailFileTest("undo regex replace all", {});
+
+        view.SetGeneratedText(QStringLiteral("a\nb"));
+        view.MarkSearchStart();
+        const auto starts = CompileSearchExpression(QStringLiteral("^"), Qt::CaseSensitive);
+        if (!view.FindRegex(starts, false, false) || view.CurrentLine() != 1 ||
+            !view.FindRegex(starts, false, false) || view.CurrentLine() != 2 ||
+            view.FindRegex(starts, false, false) || !view.FindRegex(starts, true, false) ||
+            view.CurrentLine() != 1 || view.ReplaceRegexAll(starts, QStringLiteral(">")) != 2 ||
+            view.toPlainText() != QStringLiteral(">a\n>b"))
+            return FailFileTest("zero-width regex navigation and replacement", {});
+        view.GoToLine(2);
+        view.ReturnToSearchStart();
+        if (view.CurrentLine() != 1 || view.FindRegex(QRegularExpression(QStringLiteral("[")), false, true))
+            return FailFileTest("return to start and reject invalid regex", {});
         return true;
     }
 
@@ -2256,6 +2467,7 @@ private:
             if (searchBox_->text().isEmpty())
                 return;
             lastSearch_ = searchBox_->text();
+            Current().MarkSearchStart();
             RepeatSearch(false);
             Current().setFocus();
         });
@@ -2296,7 +2508,9 @@ private:
             ShowSearch(false);
             return;
         }
-        const auto found = Current().Find(lastSearch_, backwards, searchCase_);
+        const auto found = searchRegex_
+            ? Current().FindRegex(CompileSearchExpression(lastSearch_, searchCase_), backwards, searchWrap_)
+            : Current().Find(lastSearch_, backwards, searchCase_, searchWrap_);
         if (!found) {
             const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
             statusBar()->showMessage(japanese ? QStringLiteral("見つかりませんでした") : QStringLiteral("No match"), 2800);
@@ -2317,18 +2531,45 @@ private:
         QLineEdit replacement;
         QCheckBox matchCase(label("Match case", "大文字・小文字を区別する"));
         matchCase.setChecked(searchCase_ == Qt::CaseSensitive);
+        QCheckBox regex(label("Regular expression", "正規表現"));
+        regex.setChecked(searchRegex_);
+        QCheckBox wrap(label("Wrap at start or end", "先頭（末尾）から再検索"));
+        wrap.setChecked(searchWrap_);
         QLabel result;
+        bool startMarked = false;
         layout.addRow(label("Search text", "検索文字列"), &query);
         if (replaceMode)
             layout.addRow(label("Replace with", "置換後の文字列"), &replacement);
         layout.addRow(&matchCase);
+        layout.addRow(&regex);
+        layout.addRow(&wrap);
         layout.addRow(&result);
         auto* buttons = new QHBoxLayout;
         layout.addRow(buttons);
         const auto updateSearch = [&] {
+            if (query.text().isEmpty()) {
+                result.setText(label("Enter a search term", "検索文字列を入力してください"));
+                return false;
+            }
+            const auto sensitivity = matchCase.isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
+            if (regex.isChecked()) {
+                const auto expression = CompileSearchExpression(query.text(), sensitivity);
+                if (!expression.isValid()) {
+                    result.setText(label("Invalid regular expression: ", "正規表現に誤りがあります: ") +
+                                   expression.errorString());
+                    return false;
+                }
+            }
+            if (!startMarked) {
+                Current().MarkSearchStart();
+                startMarked = true;
+            }
             lastSearch_ = query.text();
-            searchCase_ = matchCase.isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
+            searchCase_ = sensitivity;
+            searchRegex_ = regex.isChecked();
+            searchWrap_ = wrap.isChecked();
             searchBox_->setText(lastSearch_);
+            return true;
         };
         auto* previous = new QPushButton(label("Find Previous", "前を検索"), &dialog);
         auto* next = new QPushButton(label("Find Next", "次を検索"), &dialog);
@@ -2336,8 +2577,11 @@ private:
         buttons->addWidget(next);
         next->setDefault(true);
         const auto find = [&](bool backwards) {
-            updateSearch();
-            const bool found = Current().Find(lastSearch_, backwards, searchCase_);
+            if (!updateSearch())
+                return;
+            const bool found = searchRegex_
+                ? Current().FindRegex(CompileSearchExpression(lastSearch_, searchCase_), backwards, searchWrap_)
+                : Current().Find(lastSearch_, backwards, searchCase_, searchWrap_);
             result.setText(found ? label("Match found", "見つかりました") : label("No match", "見つかりませんでした"));
             if (found && !replaceMode)
                 dialog.accept();
@@ -2350,13 +2594,21 @@ private:
             buttons->addWidget(replace);
             buttons->addWidget(replaceAll);
             connect(replace, &QPushButton::clicked, &dialog, [&] {
-                updateSearch();
-                result.setText(Current().ReplaceMatch(lastSearch_, replacement.text(), searchCase_) ?
-                    label("Replaced one match", "1件を置換しました") : label("No match", "見つかりませんでした"));
+                if (!updateSearch())
+                    return;
+                const bool replaced = searchRegex_
+                    ? Current().ReplaceRegexMatch(CompileSearchExpression(lastSearch_, searchCase_),
+                                                  replacement.text(), searchWrap_)
+                    : Current().ReplaceMatch(lastSearch_, replacement.text(), searchCase_, searchWrap_);
+                result.setText(replaced ? label("Replaced one match", "1件を置換しました")
+                                        : label("No match", "見つかりませんでした"));
             });
             connect(replaceAll, &QPushButton::clicked, &dialog, [&] {
-                updateSearch();
-                const auto count = Current().ReplaceAll(lastSearch_, replacement.text(), searchCase_);
+                if (!updateSearch())
+                    return;
+                const auto count = searchRegex_
+                    ? Current().ReplaceRegexAll(CompileSearchExpression(lastSearch_, searchCase_), replacement.text())
+                    : Current().ReplaceAll(lastSearch_, replacement.text(), searchCase_);
                 result.setText(label("Replaced %1 matches", "%1件を置換しました").arg(count));
             });
         }
@@ -2374,7 +2626,9 @@ private:
     };
 
     static GrepResult RunGrep(const QString& folder, const QString& term, bool recursive,
-                              const std::function<bool()>& canceled = {})
+                              const std::function<bool()>& canceled = {},
+                              const QRegularExpression* expression = nullptr,
+                              Qt::CaseSensitivity sensitivity = Qt::CaseSensitive)
     {
         GrepResult result;
         QDirIterator files(folder, QDir::Files | QDir::NoSymLinks,
@@ -2387,7 +2641,7 @@ private:
             const auto path = files.next();
             Encoding encoding = Encoding::Utf8;
             if (const auto text = ReadGrepText(path, &encoding))
-                result.text += GrepLines(*text, path, term, &result.hits, encoding);
+                result.text += GrepLines(*text, path, term, &result.hits, encoding, expression, sensitivity);
             else
                 ++result.skipped;
         }
@@ -2436,13 +2690,21 @@ private:
         folderRow->addWidget(&browse);
         QCheckBox recursive(label("Include subfolders", "サブフォルダを含める"));
         recursive.setChecked(settings_.value("grep/recursive", true).toBool());
+        QCheckBox regex(label("Regular expression", "正規表現"));
+        QCheckBox matchCase(label("Match case", "大文字・小文字を区別する"));
+        regex.setChecked(settings_.value("grep/regex", false).toBool());
+        matchCase.setChecked(settings_.value("grep/matchCase", true).toBool());
+        QLabel error;
         QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         auto* start = buttons.button(QDialogButtonBox::Ok);
         start->setText(label("Search", "検索"));
         buttons.button(QDialogButtonBox::Cancel)->setText(label("Cancel", "キャンセル"));
-        layout.addRow(label("Search text (case sensitive)", "検索文字列（大文字・小文字を区別）"), &term);
+        layout.addRow(label("Search text", "検索文字列"), &term);
         layout.addRow(label("Start folder", "開始フォルダ"), folderRow);
         layout.addRow(&recursive);
+        layout.addRow(&regex);
+        layout.addRow(&matchCase);
+        layout.addRow(&error);
         layout.addRow(&buttons);
         const auto update = [&] {
             start->setEnabled(!term.text().isEmpty() && QFileInfo(folder.text()).isDir());
@@ -2455,7 +2717,16 @@ private:
             if (!selected.isEmpty())
                 folder.setText(selected);
         });
-        connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        const auto sensitivity = [&] { return matchCase.isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive; };
+        connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+            const auto expression = CompileSearchExpression(term.text(), sensitivity());
+            if (regex.isChecked() && !expression.isValid()) {
+                error.setText(label("Invalid regular expression: ", "正規表現に誤りがあります: ") +
+                              expression.errorString());
+                return;
+            }
+            dialog.accept();
+        });
         connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         update();
         term.setFocus();
@@ -2465,6 +2736,9 @@ private:
         const auto root = QFileInfo(folder.text()).absoluteFilePath();
         settings_.setValue("grep/folder", root);
         settings_.setValue("grep/recursive", recursive.isChecked());
+        settings_.setValue("grep/regex", regex.isChecked());
+        settings_.setValue("grep/matchCase", matchCase.isChecked());
+        const auto expression = CompileSearchExpression(term.text(), sensitivity());
         GrepResult result;
         {
             QProgressDialog progress(label("Searching files…", "ファイルを検索中…"),
@@ -2474,7 +2748,7 @@ private:
             result = RunGrep(root, term.text(), recursive.isChecked(), [&] {
                 QApplication::processEvents();
                 return progress.wasCanceled();
-            });
+            }, regex.isChecked() ? &expression : nullptr, sensitivity());
         }
         AddGrepResultTab(root, term.text(), std::move(result));
     }
@@ -2529,6 +2803,10 @@ private:
         if (!shallow.text.contains("top.txt:1: target") || shallow.text.contains("deep.txt") ||
             !deep.text.contains("top.txt:1: target") || !deep.text.contains("deep.txt:1: target"))
             return FailFileTest("Grep recursively only when requested", {});
+        const auto regex = CompileSearchExpression(QStringLiteral("^T.RGET$"), Qt::CaseInsensitive);
+        const auto regexResult = RunGrep(dir.path(), regex.pattern(), true, {}, &regex);
+        if (regexResult.hits.size() != 2)
+            return FailFileTest("Grep regex and case-insensitive match", {});
         const auto before = tabs_->count();
         AddGrepResultTab(dir.path(), QStringLiteral("target"), deep);
         if (tabs_->count() != before + 1 || !Current().toPlainText().contains("deep.txt:1: target") ||
@@ -2996,6 +3274,8 @@ private:
     QLineEdit* searchBox_ = nullptr;
     QString lastSearch_;
     Qt::CaseSensitivity searchCase_ = Qt::CaseInsensitive;
+    bool searchRegex_ = false;
+    bool searchWrap_ = true;
     QTabWidget* tabs_ = new QTabWidget;
     int nextTab_ = 1;
 };
