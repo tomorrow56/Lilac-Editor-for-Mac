@@ -37,7 +37,7 @@ Qt 6 Widgets SDKが必要です。既存SDKがCMakeに自動検出されない�
 QT_SDK=/Volumes/SanDiskSSD120G/SakuraEditorCross-Qt/sdk/6.11.3/macos
 APPLE_SDK="$(xcrun --sdk macosx --show-sdk-path)"
 cmake -S . -B build-gui -G Ninja -DSAKURA_BUILD_GUI=ON \
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.2 \
   -DCMAKE_PREFIX_PATH="$QT_SDK" -DCMAKE_OSX_SYSROOT="$APPLE_SDK" \
   -DCMAKE_CXX_FLAGS="-isystem $APPLE_SDK/usr/include/c++/v1" \
   -DCMAKE_OBJCXX_FLAGS="-isystem $APPLE_SDK/usr/include/c++/v1"
@@ -118,3 +118,7 @@ Cocoa自動テストで、macOSの編集メニューへの登録、ウインド�
 ## 調査文書
 
 [Phase 0の調査概要](docs/phase-0/PROJECT_OVERVIEW.md)に、上流コードの依存調査、移植方針、ロードマップを収録しています。
+
+## 初回配布版
+
+GitHub ReleasesのARM64用DMGにはQt 6.11.3を同梱しています。macOSの最小ターゲットは15.2です。DMG内のアプリを「アプリケーション」フォルダへドラッグして使用します。Qtの配布通知はDMG内に、対応するQtBaseのソースはリリース添付ファイルにあります。
