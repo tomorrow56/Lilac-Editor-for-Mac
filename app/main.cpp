@@ -1015,6 +1015,14 @@ public:
         Register("copy", edit->addAction(tr("&Copy"), QKeySequence::Copy, this, [this] { Current().copy(); }));
         Register("paste", edit->addAction(tr("&Paste"), QKeySequence::Paste, this, [this] { Current().paste(); }));
 #ifdef Q_OS_MAC
+        edit->addSeparator();
+        Register("emojiSymbols", edit->addAction(tr("Emoji && Symbols…"),
+            QKeySequence(Qt::ControlModifier | Qt::MetaModifier | Qt::Key_Space), this, [this] {
+                Current().setFocus(Qt::ShortcutFocusReason);
+                ShowMacCharacterViewer();
+            }));
+#endif
+#ifdef Q_OS_MAC
         if (HasMacWritingToolsAPI()) {
             edit->addSeparator();
             Register("writingTools", edit->addAction(tr("Writing Tools…"), this, &Window::ShowWritingTools));
@@ -1159,6 +1167,9 @@ public:
             raise();
             activateWindow();
             QApplication::processEvents();
+            if (!HasNativeMenuItem(japanese ? QStringLiteral("編集") : QStringLiteral("Edit"),
+                                   japanese ? QStringLiteral("絵文字と記号…") : QStringLiteral("Emoji & Symbols…")))
+                return FailFileTest("macOS Emoji & Symbols menu item", {});
             if (HasMacWritingToolsAPI() &&
                 !HasNativeMenuItem(japanese ? QStringLiteral("編集") : QStringLiteral("Edit"),
                                    japanese ? QStringLiteral("文章作成ツール…") : QStringLiteral("Writing Tools…")))
@@ -1546,7 +1557,7 @@ private:
             {"Show &Line Numbers","行番号を表示"},{"Wrap Long Lines","長い行を折り返す"},
             {"C++ Syntax Highlighting","C++構文を色分け"},{"Configure Function Keys…","ファンクションキー設定…"},
             {"Menu Language","メニュー言語"},{"Preferences…","設定…"},
-            {"Writing Tools…","文章作成ツール…"},
+            {"Writing Tools…","文章作成ツール…"},{"Emoji && Symbols…","絵文字と記号…"},
             {"C++ Syntax Colors…","C++構文の色設定…"},{"&Quit","終了"}
         };
         for (auto* action : menuBar()->actions()) {

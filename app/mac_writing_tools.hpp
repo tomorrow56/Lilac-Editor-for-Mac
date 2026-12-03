@@ -8,3 +8,5 @@ std::optional<QString> EditWithMacWritingTools(const QString& text, bool japanes
 
 bool HasNativeMenuItem(const QString& menuTitle, const QString& itemTitle);
 bool TestMacWritingToolsPanel();
+
+void ShowMacCharacterViewer();

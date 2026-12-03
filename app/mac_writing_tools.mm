@@ -108,3 +108,8 @@ bool TestMacWritingToolsPanel()
     return !HasMacWritingToolsAPI() ||
         RunWritingToolsPanel(QStringLiteral("文書"), true, true) == QStringLiteral("文書 updated");
 }
+
+void ShowMacCharacterViewer()
+{
+    [NSApp orderFrontCharacterPalette:nil];
+}
