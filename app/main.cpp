@@ -267,7 +267,7 @@ QJsonObject SyntaxDefinitions()
 
 class ExtensionHighlighter : public QSyntaxHighlighter {
 public:
-    ExtensionHighlighter(QTextDocument* document, const QString& path) : QSyntaxHighlighter(document)
+    ExtensionHighlighter(QTextDocument* document, const QString& path, const SyntaxColors& colors = {}) : QSyntaxHighlighter(document), colors_(colors)
     {
         const auto definitions = SyntaxDefinitions();
         const auto extension = QStringLiteral(".") + QFileInfo(path).suffix().toLower();
@@ -314,15 +314,24 @@ protected:
     }
 
 private:
-    static QTextCharFormat Format(const QJsonObject& object)
+    QTextCharFormat Format(const QJsonObject& object) const
     {
         QTextCharFormat format;
-        format.setForeground(QColor(object.value("color").toString()));
+        const auto original = object.value("color").toString();
+        int kind = Keyword;
+        if (object.value("italic").toBool() && original == QStringLiteral("#3f7f5f"))
+            kind = Comment;
+        else if (original == QStringLiteral("#1c00cf"))
+            kind = Number;
+        else if (original == QStringLiteral("#2a00ff") || original == QStringLiteral("#c7254e"))
+            kind = String;
+        format.setForeground(colors_[kind].isValid() ? colors_[kind] : QColor(original));
         if (object.value("bold").toBool())
             format.setFontWeight(QFont::Bold);
         format.setFontItalic(object.value("italic").toBool());
         return format;
     }
+    SyntaxColors colors_;
     QList<QPair<QRegularExpression, QTextCharFormat>> rules_;
     bool multiline_ = false;
     QRegularExpression start_, end_;
@@ -558,7 +567,7 @@ public:
             return;
         const auto suffix = QStringLiteral(".") + QFileInfo(path_).suffix().toLower();
         if (SyntaxDefinitions().value("extensions").toObject().contains(suffix)) {
-            extensionHighlighter_ = std::make_unique<ExtensionHighlighter>(document(), path_);
+            extensionHighlighter_ = std::make_unique<ExtensionHighlighter>(document(), path_, syntaxColors_);
         } else if (path_.isEmpty()) {
             highlighter_ = std::make_unique<SourceHighlighter>(document(), syntaxColors_);
         }
@@ -567,7 +576,9 @@ public:
     void SetSyntaxColors(const SyntaxColors& colors)
     {
         syntaxColors_ = colors;
-        if (highlighter_)
+        if (extensionHighlighter_)
+            RefreshExtensionHighlight();
+        else if (highlighter_)
             highlighter_->SetColors(colors);
     }
 
@@ -1535,7 +1546,7 @@ public:
         });
         syntaxAction_ = syntax;
         Register("syntax", syntax);
-        Register("syntaxColors", view->addAction(tr("C++ Syntax Colors…"), this, &Window::ConfigureSyntaxColors));
+        Register("syntaxColors", view->addAction(tr("Syntax Colors…"), this, &Window::ConfigureSyntaxColors));
         auto* toolbarVisible = view->addAction(tr("Show Toolbar"));
         toolbarVisible->setCheckable(true);
         toolbarVisible->setChecked(settings_.value("view/toolbar", true).toBool());
@@ -2035,7 +2046,7 @@ private:
             {"Syntax Highlighting","シンタックスハイライト"},{"Configure Function Keys…","ファンクションキー設定…"},
             {"Menu Language","メニュー言語"},{"Preferences…","設定…"},
             {"Writing Tools…","文章作成ツール…"},{"Emoji && Symbols…","絵文字と記号…"},
-            {"C++ Syntax Colors…","C++構文の色設定…"},{"&Quit","終了"}
+            {"Syntax Colors…","構文の色設定…"},{"&Quit","終了"}
         };
         for (auto* action : menuBar()->actions()) {
             TranslateAction(action, labels, japanese);
@@ -2171,7 +2182,7 @@ private:
             return QString::fromUtf8(japanese ? ja : en);
         };
         QDialog dialog(this);
-        dialog.setWindowTitle(label("C++ Syntax Colors", "C++構文の色設定"));
+        dialog.setWindowTitle(label("Syntax Colors", "構文の色設定"));
         QFormLayout layout(&dialog);
         auto colors = ReadSyntaxColors();
         std::array<QPushButton*, TokenCount> swatches{};
