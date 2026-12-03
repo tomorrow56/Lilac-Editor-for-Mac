@@ -32,7 +32,6 @@
 #include <QCheckBox>
 #include <QDialog>
 #include <QDirIterator>
-#include <QInputDialog>
 #include <QProgressDialog>
 #include <QVBoxLayout>
 #include <QFormLayout>
@@ -485,6 +484,14 @@ public:
     const QString& Path() const { return path_; }
     Encoding FileEncoding() const { return encoding_; }
     Encoding DiskEncoding() const { return savedEncoding_; }
+
+    void SetGeneratedText(const QString& text)
+    {
+        ClearMouseRectangle();
+        model_ = sakura::Document(text.toStdU16String());
+        RestoreModel();
+        moveCursor(QTextCursor::Start);
+    }
 
     bool ChangeEncoding(Encoding encoding, QString& error)
     {
@@ -987,7 +994,7 @@ public:
                  edit->addAction(tr("Rectangle by Line and Column…"), this, &Window::ShowRectangle));
         auto* search = menuBar()->addMenu(tr("&Search"));
         Register("find", search->addAction(tr("&Find and Replace…"), QKeySequence::Find, this, &Window::ShowSearch));
-        Register("grep", search->addAction(tr("&Grep Folder…"), this, &Window::ShowGrep));
+        Register("grep", search->addAction(tr("&Grep…"), this, &Window::ShowGrep));
         auto* view = menuBar()->addMenu(tr("&View"));
         lineNumbersAction_ = view->addAction(tr("Show &Line Numbers"));
         lineNumbersAction_->setCheckable(true);
@@ -1163,7 +1170,7 @@ public:
             return false;
         CloseTab(tabs_->currentIndex());
         return &Current() == &first && first.toPlainText() == QStringLiteral("桜\nABC") &&
-            RecentFilesSmokeTest() && RectangleSmokeTest() && EncodingSmokeTest() && SearchSmokeTest() && FileSmokeTest();
+            GrepFolderSmokeTest() && RecentFilesSmokeTest() && RectangleSmokeTest() && EncodingSmokeTest() && SearchSmokeTest() && FileSmokeTest();
     }
 
 protected:
@@ -1437,7 +1444,7 @@ private:
             {"&Undo","元に戻す"},{"&Redo","やり直す"},{"Cu&t","切り取り"},{"&Copy","コピー"},
             {"&Paste","貼り付け"},{"Mouse Rectangle Selection","マウスで矩形選択"},
             {"Rectangle by Line and Column…","矩形範囲を数値で指定…"},
-            {"&Find and Replace…","検索・置換…"},{"&Grep Folder…","フォルダ内検索…"},
+            {"&Find and Replace…","検索・置換…"},{"&Grep…","Grep…"},
             {"Show &Line Numbers","行番号を表示"},{"Wrap Long Lines","長い行を折り返す"},
             {"C++ Syntax Highlighting","C++構文を色分け"},{"Configure Function Keys…","ファンクションキー設定…"},
             {"Menu Language","メニュー言語"},{"Preferences…","設定…"},
@@ -1974,51 +1981,130 @@ private:
         dialog.exec();
     }
 
-    void ShowGrep()
-    {
-        bool accepted = false;
-        const auto term = QInputDialog::getText(this, tr("Grep Folder"), tr("Find (case sensitive)"),
-                                                QLineEdit::Normal, {}, &accepted);
-        if (!accepted || term.isEmpty())
-            return;
-        const auto folder = QFileDialog::getExistingDirectory(this, tr("Grep Folder"));
-        if (folder.isEmpty())
-            return;
-        QString results;
+    struct GrepResult {
+        QString text;
         qsizetype skipped = 0;
         bool canceled = false;
+    };
+
+    static GrepResult RunGrep(const QString& folder, const QString& term, bool recursive,
+                              const std::function<bool()>& canceled = {})
+    {
+        GrepResult result;
+        QDirIterator files(folder, QDir::Files | QDir::NoSymLinks,
+                           recursive ? QDirIterator::Subdirectories : QDirIterator::NoIteratorFlags);
+        while (files.hasNext()) {
+            if (canceled && canceled()) {
+                result.canceled = true;
+                break;
+            }
+            const auto path = files.next();
+            if (const auto text = ReadGrepText(path))
+                result.text += GrepLines(*text, path, term);
+            else
+                ++result.skipped;
+        }
+        return result;
+    }
+
+    void AddGrepResultTab(const QString& folder, const QString& term, const GrepResult& result)
+    {
+        const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+        const auto status = result.canceled
+            ? (japanese ? QStringLiteral("中止しました。途中結果です。スキップ: %1 件")
+                        : QStringLiteral("Canceled. Partial results. Skipped files: %1"))
+            : (japanese ? QStringLiteral("検索完了。スキップ: %1 件")
+                        : QStringLiteral("Search finished. Skipped files: %1"));
+        const auto header = QStringLiteral("Grep: %1\n%2\n%3\n\n").arg(term, folder, status.arg(result.skipped));
+        auto* view = new Editor;
+        view->SetGeneratedText(header + (result.text.isEmpty()
+            ? (japanese ? QStringLiteral("一致なし\n") : QStringLiteral("No match\n"))
+            : result.text));
+        AddTab(view, QStringLiteral("Grep: %1").arg(term));
+    }
+
+    void ShowGrep()
+    {
+        const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+        const auto label = [japanese](const char* en, const char* ja) {
+            return QString::fromUtf8(japanese ? ja : en);
+        };
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("Grep"));
+        QFormLayout layout(&dialog);
+        QLineEdit term;
+        QLineEdit folder(settings_.value("grep/folder", QDir::homePath()).toString());
+        QPushButton browse(label("Browse…", "選択…"));
+        auto* folderRow = new QHBoxLayout;
+        folderRow->addWidget(&folder, 1);
+        folderRow->addWidget(&browse);
+        QCheckBox recursive(label("Include subfolders", "サブフォルダを含める"));
+        recursive.setChecked(settings_.value("grep/recursive", true).toBool());
+        QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        auto* start = buttons.button(QDialogButtonBox::Ok);
+        start->setText(label("Search", "検索"));
+        buttons.button(QDialogButtonBox::Cancel)->setText(label("Cancel", "キャンセル"));
+        layout.addRow(label("Search text (case sensitive)", "検索文字列（大文字・小文字を区別）"), &term);
+        layout.addRow(label("Start folder", "開始フォルダ"), folderRow);
+        layout.addRow(&recursive);
+        layout.addRow(&buttons);
+        const auto update = [&] {
+            start->setEnabled(!term.text().isEmpty() && QFileInfo(folder.text()).isDir());
+        };
+        connect(&term, &QLineEdit::textChanged, &dialog, update);
+        connect(&folder, &QLineEdit::textChanged, &dialog, update);
+        connect(&browse, &QPushButton::clicked, &dialog, [&] {
+            const auto selected = QFileDialog::getExistingDirectory(&dialog,
+                label("Choose Grep Start Folder", "Grepの開始フォルダを選択"), folder.text());
+            if (!selected.isEmpty())
+                folder.setText(selected);
+        });
+        connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        update();
+        term.setFocus();
+        if (dialog.exec() != QDialog::Accepted)
+            return;
+
+        const auto root = QFileInfo(folder.text()).absoluteFilePath();
+        settings_.setValue("grep/folder", root);
+        settings_.setValue("grep/recursive", recursive.isChecked());
+        GrepResult result;
         {
-            QProgressDialog progress(tr("Searching files…"), tr("Cancel"), 0, 0, this);
+            QProgressDialog progress(label("Searching files…", "ファイルを検索中…"),
+                                     label("Cancel", "中止"), 0, 0, this);
             progress.setWindowModality(Qt::WindowModal);
             progress.show();
-            QDirIterator files(folder, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
-            while (files.hasNext()) {
+            result = RunGrep(root, term.text(), recursive.isChecked(), [&] {
                 QApplication::processEvents();
-                if (progress.wasCanceled()) {
-                    canceled = true;
-                    break;
-                }
-                const auto path = files.next();
-                const auto text = ReadGrepText(path);
-                if (text)
-                    results += GrepLines(*text, path, term);
-                else
-                    ++skipped;
-            }
+                return progress.wasCanceled();
+            });
         }
-        QDialog dialog(this);
-        dialog.setWindowTitle(tr("Grep Results"));
-        dialog.resize(850, 550);
-        QVBoxLayout layout(&dialog);
-        QLabel status(canceled ? tr("Canceled. Partial results. Skipped files: %1").arg(skipped)
-                               : tr("Search finished. Skipped files: %1").arg(skipped));
-        QPlainTextEdit output;
-        output.setReadOnly(true);
-        output.setLineWrapMode(QPlainTextEdit::NoWrap);
-        output.setPlainText(results.isEmpty() ? tr("No match") : results);
-        layout.addWidget(&status);
-        layout.addWidget(&output);
-        dialog.exec();
+        AddGrepResultTab(root, term.text(), result);
+    }
+
+    bool GrepFolderSmokeTest()
+    {
+        QTemporaryDir dir;
+        if (!dir.isValid() || !QDir(dir.path()).mkdir("nested"))
+            return FailFileTest("Grep folder fixture", {});
+        for (const auto& name : {QStringLiteral("top.txt"), QStringLiteral("nested/deep.txt")}) {
+            QFile file(dir.filePath(name));
+            if (!file.open(QIODevice::WriteOnly) || file.write("target\n") != 7)
+                return FailFileTest("Grep file fixture", file.errorString());
+        }
+        const auto shallow = RunGrep(dir.path(), QStringLiteral("target"), false);
+        const auto deep = RunGrep(dir.path(), QStringLiteral("target"), true);
+        if (!shallow.text.contains("top.txt:1: target") || shallow.text.contains("deep.txt") ||
+            !deep.text.contains("top.txt:1: target") || !deep.text.contains("deep.txt:1: target"))
+            return FailFileTest("Grep recursively only when requested", {});
+        const auto before = tabs_->count();
+        AddGrepResultTab(dir.path(), QStringLiteral("target"), deep);
+        if (tabs_->count() != before + 1 || !Current().toPlainText().contains("deep.txt:1: target") ||
+            Current().Modified() || !tabs_->tabText(tabs_->currentIndex()).startsWith("Grep:"))
+            return FailFileTest("Grep creates a new result tab", {});
+        CloseTab(tabs_->currentIndex());
+        return true;
     }
 
     bool EncodingSmokeTest()
