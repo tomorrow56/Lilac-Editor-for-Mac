@@ -908,7 +908,7 @@ class Window : public QMainWindow {
 public:
     explicit Window(bool persistRecent = true) : persistRecent_(persistRecent)
     {
-        setWindowTitle("Sakura Editor Cross");
+        setWindowTitle("Sakura Editor for Mac");
         resize(900, 620);
         menuBar()->setNativeMenuBar(false);
         setCentralWidget(tabs_);
@@ -2463,7 +2463,7 @@ private:
 int main(int argc, char** argv)
 {
     QApplication app(argc, argv);
-    app.setApplicationName(QStringLiteral("Sakura Editor Cross"));
+    app.setApplicationName(QStringLiteral("Sakura Editor for Mac"));
     const bool smokeTest = app.arguments().contains(QStringLiteral("--smoke-test"));
     Window window(!smokeTest);
 #ifdef Q_OS_MAC

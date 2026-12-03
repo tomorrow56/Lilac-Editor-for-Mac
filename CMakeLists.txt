@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(SakuraEditorCross LANGUAGES CXX)
+project(SakuraEditorForMac LANGUAGES CXX)
 
 add_library(sakura_core core/document.cpp)
 target_include_directories(sakura_core PUBLIC core)
@@ -27,6 +27,7 @@ if(SAKURA_BUILD_GUI)
     set_target_properties(sakura_cross PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
   endif()
   set_target_properties(sakura_cross PROPERTIES
-    OUTPUT_NAME "Sakura Editor Cross"
+    OUTPUT_NAME "Sakura Editor for Mac"
+    MACOSX_BUNDLE_BUNDLE_NAME "Sakura Editor for Mac"
     MACOSX_BUNDLE_GUI_IDENTIFIER "org.sakura-editor-cross.app")
 endif()

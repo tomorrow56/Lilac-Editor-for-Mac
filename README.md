@@ -1,4 +1,4 @@
-# Sakura Editor Cross
+# Sakura Editor for Mac
 
 Phase 7の基本機能を含む作業ツリー。Apple Silicon向けに、Qt 6 WidgetsとC++20の編集コアをつなぐ最初の実装です。
 
@@ -42,7 +42,7 @@ cmake -S . -B build-gui -G Ninja -DSAKURA_BUILD_GUI=ON \
   -DCMAKE_CXX_FLAGS="-isystem $APPLE_SDK/usr/include/c++/v1" \
   -DCMAKE_OBJCXX_FLAGS="-isystem $APPLE_SDK/usr/include/c++/v1"
 cmake --build build-gui
-open 'build-gui/Sakura Editor Cross.app'
+open 'build-gui/Sakura Editor for Mac.app'
 ```
 
 標準日本語IMEの候補選択・再変換の手動確認が残っています。Qt試作の履歴再生は文書全体を再表示します。
