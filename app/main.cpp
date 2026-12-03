@@ -1,4 +1,5 @@
 #include "document.hpp"
+#include "edit_macro.hpp"
 #include <QtGlobal>
 
 #ifdef Q_OS_MAC
@@ -247,7 +248,8 @@ public:
             const auto inserted = range.selectedText()
                 .replace(QChar::ParagraphSeparator, QLatin1Char('\n')).toStdU16String();
             try {
-                model_.Replace(offset, removed, inserted);
+                if (model_.Replace(offset, removed, inserted) && recordingOrigin_)
+                    recording_.edits.push_back({offset - *recordingOrigin_, static_cast<std::size_t>(removed), inserted});
             } catch (const std::exception&) {
                 RestoreModel();
                 return;
@@ -258,6 +260,8 @@ public:
 
     void UndoEdit()
     {
+        if (recordingOrigin_)
+            return;
         ClearMouseRectangle();
         if (model_.Undo())
             RestoreModel();
@@ -265,9 +269,41 @@ public:
 
     void RedoEdit()
     {
+        if (recordingOrigin_)
+            return;
         ClearMouseRectangle();
         if (model_.Redo())
             RestoreModel();
+    }
+
+    void BeginMacro()
+    {
+        recording_ = {};
+        recordingOrigin_ = textCursor().position();
+    }
+
+    sakura::EditMacro EndMacro()
+    {
+        recording_.finalCaret = textCursor().position() - *recordingOrigin_;
+        recordingOrigin_.reset();
+        return std::move(recording_);
+    }
+
+    bool PlayMacro(const sakura::EditMacro& macro)
+    {
+        if (recordingOrigin_)
+            return false;
+        const auto patch = sakura::PlanMacro(model_.Text(), textCursor().position(), macro);
+        if (!patch || patch->caret > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            return false;
+        ClearMouseRectangle();
+        if (model_.Replace(patch->offset, patch->removed, patch->inserted))
+            RestoreModel();
+        auto caret = textCursor();
+        caret.setPosition(static_cast<int>(patch->caret));
+        setTextCursor(caret);
+        ensureCursorVisible();
+        return true;
     }
 
     void SetEditorMetrics(int pointSize, int tabColumns)
@@ -896,6 +932,8 @@ private:
 
     LineNumberArea gutter_{this, [this](const QRect& rect) { PaintGutter(rect); }};
     sakura::Document model_;
+    std::optional<int> recordingOrigin_;
+    sakura::EditMacro recording_;
     bool rectangleMode_ = false;
     std::optional<QPoint> dragAnchor_;
     std::optional<Rectangle> mouseRectangle_;
@@ -995,6 +1033,14 @@ public:
         auto* search = menuBar()->addMenu(tr("&Search"));
         Register("find", search->addAction(tr("&Find and Replace…"), QKeySequence::Find, this, &Window::ShowSearch));
         Register("grep", search->addAction(tr("&Grep…"), this, &Window::ShowGrep));
+        auto* macro = menuBar()->addMenu(tr("&Macro"));
+        beginMacroAction_ = macro->addAction(tr("Start Recording"), this, &Window::StartMacro);
+        stopMacroAction_ = macro->addAction(tr("Stop Recording"), this, &Window::StopMacro);
+        playMacroAction_ = macro->addAction(tr("Replay Recorded Edits"), this, &Window::ReplayMacro);
+        Register("macroStart", beginMacroAction_);
+        Register("macroStop", stopMacroAction_);
+        Register("macroReplay", playMacroAction_);
+        UpdateMacroActions();
         auto* view = menuBar()->addMenu(tr("&View"));
         lineNumbersAction_ = view->addAction(tr("Show &Line Numbers"));
         lineNumbersAction_->setCheckable(true);
@@ -1110,11 +1156,15 @@ public:
                 nativeMenu_->actions().size() != menuBar()->actions().size())
                 return FailFileTest("both native and window menu bars", {});
             const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+            raise();
+            activateWindow();
+            QApplication::processEvents();
             if (HasMacWritingToolsAPI() &&
-                (!HasNativeMenuItem(japanese ? QStringLiteral("編集") : QStringLiteral("Edit"),
-                                    japanese ? QStringLiteral("文章作成ツール…") : QStringLiteral("Writing Tools…")) ||
-                 !TestMacWritingToolsPanel()))
-                return FailFileTest("macOS Edit menu and Writing Tools text panel", {});
+                !HasNativeMenuItem(japanese ? QStringLiteral("編集") : QStringLiteral("Edit"),
+                                   japanese ? QStringLiteral("文章作成ツール…") : QStringLiteral("Writing Tools…")))
+                return FailFileTest("macOS Edit menu", {});
+            if (!TestMacWritingToolsPanel())
+                return FailFileTest("Writing Tools text panel", {});
         }
 #endif
         if (!InterfaceSmokeTest())
@@ -1170,7 +1220,7 @@ public:
             return false;
         CloseTab(tabs_->currentIndex());
         return &Current() == &first && first.toPlainText() == QStringLiteral("桜\nABC") &&
-            GrepFolderSmokeTest() && RecentFilesSmokeTest() && RectangleSmokeTest() && EncodingSmokeTest() && SearchSmokeTest() && FileSmokeTest();
+            MacroSmokeTest() && GrepFolderSmokeTest() && RecentFilesSmokeTest() && RectangleSmokeTest() && EncodingSmokeTest() && SearchSmokeTest() && FileSmokeTest();
     }
 
 protected:
@@ -1400,6 +1450,45 @@ private:
     }
 #endif
 
+    void UpdateMacroActions()
+    {
+        beginMacroAction_->setEnabled(!recordingEditor_);
+        stopMacroAction_->setEnabled(recordingEditor_ != nullptr);
+        playMacroAction_->setEnabled(!recordingEditor_ && !macro_.edits.empty());
+    }
+
+    void StartMacro()
+    {
+        if (recordingEditor_)
+            return;
+        recordingEditor_ = &Current();
+        recordingEditor_->BeginMacro();
+        UpdateMacroActions();
+        UpdateRectangleStatus();
+    }
+
+    void StopMacro()
+    {
+        if (!recordingEditor_)
+            return;
+        auto recorded = recordingEditor_->EndMacro();
+        recordingEditor_ = nullptr;
+        if (!recorded.edits.empty())
+            macro_ = std::move(recorded);
+        UpdateMacroActions();
+        UpdateRectangleStatus();
+    }
+
+    void ReplayMacro()
+    {
+        if (!Current().PlayMacro(macro_)) {
+            const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+            QMessageBox::information(this, japanese ? QStringLiteral("マクロ") : QStringLiteral("Macro"),
+                japanese ? QStringLiteral("この位置では記録した編集を再生できません。")
+                         : QStringLiteral("The recorded edits cannot be replayed at this position."));
+        }
+    }
+
     void SetLanguage(const QString& code)
     {
         settings_.setValue("view/language", code);
@@ -1422,6 +1511,13 @@ private:
 
     void UpdateRectangleStatus()
     {
+        if (recordingEditor_) {
+            statusBar()->show();
+            statusBar()->showMessage(settings_.value("view/language", "ja") == QStringLiteral("ja")
+                ? QStringLiteral("編集中のタブでマクロを記録しています")
+                : QStringLiteral("Recording edits in the source tab"));
+            return;
+        }
         if (!rectangleAction_->isChecked()) {
             if (statusBar()->isVisible())
                 statusBar()->hide();
@@ -1436,7 +1532,9 @@ private:
     void UpdateMenuLanguage(bool japanese)
     {
         static const QHash<QString, QString> labels{
-            {"&File","ファイル"},{"&Edit","編集"},{"&Search","検索"},{"&View","表示"},
+            {"&File","ファイル"},{"&Edit","編集"},{"&Search","検索"},{"&View","表示"},{"&Macro","マクロ"},
+            {"Start Recording","記録を開始"},{"Stop Recording","記録を停止"},
+            {"Replay Recorded Edits","記録した編集を再生"},
             {"&New Tab","新しいタブ"},{"&Open…","開く…"},{"Open as CP932…","CP932で開く…"},
             {"Recently Opened Files","最近開いたファイル"},{"Change Save Encoding","保存文字コードを変更"},
             {"&Save","保存"},{"Save &As…","別名で保存…"},{"Save As UTF-8…","UTF-8で別名保存…"},
@@ -2083,6 +2181,41 @@ private:
         AddGrepResultTab(root, term.text(), result);
     }
 
+    bool MacroSmokeTest()
+    {
+        NewTab();
+        auto& source = Current();
+        source.SetGeneratedText(QStringLiteral("桜"));
+        beginMacroAction_->trigger();
+        source.insertPlainText(QStringLiteral("["));
+        source.moveCursor(QTextCursor::End);
+        source.insertPlainText(QStringLiteral("]"));
+        stopMacroAction_->trigger();
+        if (source.toPlainText() != QStringLiteral("[桜]") || !playMacroAction_->isEnabled())
+            return FailFileTest("record edits with cursor movement", {});
+        source.UndoEdit();
+        source.UndoEdit();
+        CloseTab(tabs_->currentIndex());
+
+        NewTab();
+        auto& target = Current();
+        target.SetGeneratedText(QStringLiteral("前木後"));
+        auto cursor = target.textCursor();
+        cursor.setPosition(1);
+        target.setTextCursor(cursor);
+        playMacroAction_->trigger();
+        if (target.toPlainText() != QStringLiteral("前[木]後") || target.textCursor().position() != 4)
+            return FailFileTest("replay macro at a new position", {});
+        target.UndoEdit();
+        if (target.toPlainText() != QStringLiteral("前木後") || target.Modified())
+            return FailFileTest("one Undo restores the target", {});
+        target.SetGeneratedText(QStringLiteral("🌸"));
+        if (target.PlayMacro(macro_) || target.Modified() || target.toPlainText() != QStringLiteral("🌸"))
+            return FailFileTest("invalid macro replay makes no edits", {});
+        CloseTab(tabs_->currentIndex());
+        return true;
+    }
+
     bool GrepFolderSmokeTest()
     {
         QTemporaryDir dir;
@@ -2268,6 +2401,8 @@ private:
         auto* view = static_cast<Editor*>(tabs_->widget(index));
         if (!view || !ConfirmClose(*view))
             return;
+        if (view == recordingEditor_)
+            StopMacro();
         tabs_->removeTab(index);
         view->deleteLater();
         if (!tabs_->count())
@@ -2438,6 +2573,8 @@ private:
                 tabs_->setCurrentIndex(i);
                 auto& current = Current();
                 if (current.DiskEncoding() != encoding) {
+                    if (&current == recordingEditor_)
+                        StopMacro();
                     if (!ConfirmClose(current))
                         return false;
                     QString error;
@@ -2533,6 +2670,11 @@ private:
     std::array<QAction*, recentLimit_> recentActions_{};
     QList<Command> commands_;
     std::array<QAction*, 20> alternateActions_{};
+    QAction* beginMacroAction_ = nullptr;
+    QAction* stopMacroAction_ = nullptr;
+    QAction* playMacroAction_ = nullptr;
+    Editor* recordingEditor_ = nullptr;
+    sakura::EditMacro macro_;
     QAction* lineNumbersAction_ = nullptr;
     QAction* wrapAction_ = nullptr;
     QAction* rectangleAction_ = nullptr;

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(SakuraEditorForMac VERSION 0.1.0 LANGUAGES CXX)
 
-add_library(sakura_core core/document.cpp)
+add_library(sakura_core core/document.cpp core/edit_macro.cpp)
 target_include_directories(sakura_core PUBLIC core)
 target_compile_features(sakura_core PUBLIC cxx_std_20)
 set_target_properties(sakura_core PROPERTIES CXX_EXTENSIONS OFF)
