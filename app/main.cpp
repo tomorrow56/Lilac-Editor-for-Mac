@@ -546,22 +546,22 @@ public:
 
     void SetHighlight(bool enabled)
     {
-        extensionHighlighter_.reset();
-        if (enabled && !highlighter_)
-            highlighter_ = std::make_unique<SourceHighlighter>(document(), syntaxColors_);
-        else if (!enabled)
-            highlighter_.reset();
+        highlightEnabled_ = enabled;
+        RefreshExtensionHighlight();
     }
 
     void RefreshExtensionHighlight()
     {
-        const auto suffix = QStringLiteral(".") + QFileInfo(path_).suffix().toLower();
-        if (!SyntaxDefinitions().value("extensions").toObject().contains(suffix)) {
-            extensionHighlighter_.reset();
-            return;
-        }
+        extensionHighlighter_.reset();
         highlighter_.reset();
-        extensionHighlighter_ = std::make_unique<ExtensionHighlighter>(document(), path_);
+        if (!highlightEnabled_)
+            return;
+        const auto suffix = QStringLiteral(".") + QFileInfo(path_).suffix().toLower();
+        if (SyntaxDefinitions().value("extensions").toObject().contains(suffix)) {
+            extensionHighlighter_ = std::make_unique<ExtensionHighlighter>(document(), path_);
+        } else if (path_.isEmpty()) {
+            highlighter_ = std::make_unique<SourceHighlighter>(document(), syntaxColors_);
+        }
     }
 
     void SetSyntaxColors(const SyntaxColors& colors)
@@ -1387,6 +1387,7 @@ private:
     QString path_;
     QByteArray savedBytes_;
     QByteArray ending_ = "\n";
+    bool highlightEnabled_ = true;
     SyntaxColors syntaxColors_;
     std::unique_ptr<SourceHighlighter> highlighter_;
     std::unique_ptr<ExtensionHighlighter> extensionHighlighter_;
@@ -1524,11 +1525,11 @@ public:
                 static_cast<Editor*>(tabs_->widget(i))->SetWrap(enabled);
         });
         Register("wrap", wrapAction_);
-        auto* syntax = view->addAction(tr("C++ Syntax Highlighting"));
+        auto* syntax = view->addAction(tr("Syntax Highlighting"));
         syntax->setCheckable(true);
-        syntax->setChecked(settings_.value("view/syntax", false).toBool());
+        syntax->setChecked(settings_.value("view/highlightEnabled", true).toBool());
         connect(syntax, &QAction::toggled, this, [this](bool enabled) {
-            settings_.setValue("view/syntax", enabled);
+            settings_.setValue("view/highlightEnabled", enabled);
             for (int i = 0; i < tabs_->count(); ++i)
                 static_cast<Editor*>(tabs_->widget(i))->SetHighlight(enabled);
         });
@@ -2031,7 +2032,7 @@ private:
             {"&Replace…","置換…"},{"Return to Search Start","検索開始位置へ戻る"},{"Go to &Line…","指定行へジャンプ…"},{"&Grep…","Grep…"},
             {"Show Toolbar","ツールバーを表示"},{"Show Status Bar","ステータスバーを表示"},
             {"Show &Line Numbers","行番号を表示"},{"Wrap Long Lines","長い行を折り返す"},
-            {"C++ Syntax Highlighting","C++構文を色分け"},{"Configure Function Keys…","ファンクションキー設定…"},
+            {"Syntax Highlighting","シンタックスハイライト"},{"Configure Function Keys…","ファンクションキー設定…"},
             {"Menu Language","メニュー言語"},{"Preferences…","設定…"},
             {"Writing Tools…","文章作成ツール…"},{"Emoji && Symbols…","絵文字と記号…"},
             {"C++ Syntax Colors…","C++構文の色設定…"},{"&Quit","終了"}
@@ -2257,7 +2258,7 @@ private:
         editorForm.addRow(label("Menu language", "メニュー言語"), &language);
         editorForm.addRow(label("Show line numbers", "行番号を表示"), &numbers);
         editorForm.addRow(label("Wrap long lines", "長い行を折り返す"), &wrap);
-        editorForm.addRow(label("C++ syntax highlighting", "C++構文を色分け"), &syntax);
+        editorForm.addRow(label("Syntax highlighting", "シンタックスハイライト"), &syntax);
         editorForm.addRow(label("Editor font size (pt)", "本文の文字サイズ（pt）"), &size);
         editorForm.addRow(label("Tab width (columns)", "タブ幅（桁）"), &tabs);
         pages.addTab(&editorPage, label("Editor", "エディタ"));

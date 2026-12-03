@@ -162,3 +162,5 @@ Grep結果タブでは、結果行のReturnキーまたはダブルクリック�
 [t56-editor](https://github.com/tomorrow56/t56-editor) のMITライセンスのルールと拡張子対応を取り込み、C++のQt描画処理に接続しました。Python、JavaScript／TypeScript／JSX／TSX、HTML、CSS／SCSS／Sass、C／C++、Rust、JSON、Markdown、Shellに対応します。開くときと保存後に拡張子で自動選択します。元の著作権表示は licenses/t56-editor-MIT.txt に収録しています。
 
 拡張子別の配色は取り込み元の設定を使用します。既存のC++色設定との統合や、言語ごとの詳細な構文解析は今後の調整対象です。
+
+「表示 → シンタックスハイライト」は拡張子別の自動色分けを含めた共通のON／OFFです。初期値はONです。未保存の新規タブでは簡易C++、既知の拡張子ではその言語のルール、未対応拡張子では通常のテキスト表示になります。
