@@ -23,6 +23,9 @@
 #include <QStyle>
 #include <QSyntaxHighlighter>
 #include <QTabBar>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
 #include <QScrollBar>
 #include <QToolBar>
 #include <QInputDialog>
@@ -250,6 +253,82 @@ QColor DefaultSyntaxColor(int token)
     return (QApplication::palette().color(QPalette::Base).lightness() < 128 ? dark : light).at(token);
 }
 
+
+QJsonObject SyntaxDefinitions()
+{
+    static const auto definitions = [] {
+        QFile file(QStringLiteral(":/app/syntax_rules.json"));
+        if (!file.open(QIODevice::ReadOnly))
+            return QJsonObject();
+        return QJsonDocument::fromJson(file.readAll()).object();
+    }();
+    return definitions;
+}
+
+class ExtensionHighlighter : public QSyntaxHighlighter {
+public:
+    ExtensionHighlighter(QTextDocument* document, const QString& path) : QSyntaxHighlighter(document)
+    {
+        const auto definitions = SyntaxDefinitions();
+        const auto extension = QStringLiteral(".") + QFileInfo(path).suffix().toLower();
+        const auto language = definitions.value("extensions").toObject().value(extension).toString();
+        const auto profile = definitions.value("languages").toObject().value(language).toObject();
+        for (const auto value : profile.value("rules").toArray()) {
+            const auto rule = value.toObject();
+            rules_.append({QRegularExpression(rule.value("pattern").toString()), Format(rule)});
+        }
+        const auto multi = profile.value("multi").toObject();
+        start_ = QRegularExpression(multi.value("start").toString());
+        end_ = QRegularExpression(multi.value("end").toString());
+        multiFormat_ = Format(multi);
+        multiline_ = !multi.isEmpty();
+    }
+
+protected:
+    void highlightBlock(const QString& text) override
+    {
+        for (const auto& rule : rules_) {
+            auto matches = rule.first.globalMatch(text);
+            while (matches.hasNext()) {
+                const auto match = matches.next();
+                setFormat(match.capturedStart(), match.capturedLength(), rule.second);
+            }
+        }
+        setCurrentBlockState(0);
+        if (!multiline_)
+            return;
+        qsizetype offset = previousBlockState() == 1 ? 0 : start_.match(text).capturedStart();
+        while (offset >= 0) {
+            const auto opening = start_.match(text, offset);
+            const auto scan = previousBlockState() == 1 && offset == 0 ? offset :
+                offset + std::max<qsizetype>(1, opening.capturedLength());
+            const auto closing = end_.match(text, scan);
+            if (!closing.hasMatch()) {
+                setFormat(offset, text.size() - offset, multiFormat_);
+                setCurrentBlockState(1);
+                break;
+            }
+            setFormat(offset, closing.capturedEnd() - offset, multiFormat_);
+            offset = start_.match(text, closing.capturedEnd()).capturedStart();
+        }
+    }
+
+private:
+    static QTextCharFormat Format(const QJsonObject& object)
+    {
+        QTextCharFormat format;
+        format.setForeground(QColor(object.value("color").toString()));
+        if (object.value("bold").toBool())
+            format.setFontWeight(QFont::Bold);
+        format.setFontItalic(object.value("italic").toBool());
+        return format;
+    }
+    QList<QPair<QRegularExpression, QTextCharFormat>> rules_;
+    bool multiline_ = false;
+    QRegularExpression start_, end_;
+    QTextCharFormat multiFormat_;
+};
+
 class SourceHighlighter : public QSyntaxHighlighter {
 public:
     SourceHighlighter(QTextDocument* parent, const SyntaxColors& colors)
@@ -338,6 +417,13 @@ public:
             }
             document()->setModified(Modified());
         });
+    }
+
+    ~Editor() override
+    {
+        const QSignalBlocker blocker(document());
+        highlighter_.reset();
+        extensionHighlighter_.reset();
     }
 
     void UndoEdit()
@@ -460,10 +546,22 @@ public:
 
     void SetHighlight(bool enabled)
     {
+        extensionHighlighter_.reset();
         if (enabled && !highlighter_)
             highlighter_ = std::make_unique<SourceHighlighter>(document(), syntaxColors_);
         else if (!enabled)
             highlighter_.reset();
+    }
+
+    void RefreshExtensionHighlight()
+    {
+        const auto suffix = QStringLiteral(".") + QFileInfo(path_).suffix().toLower();
+        if (!SyntaxDefinitions().value("extensions").toObject().contains(suffix)) {
+            extensionHighlighter_.reset();
+            return;
+        }
+        highlighter_.reset();
+        extensionHighlighter_ = std::make_unique<ExtensionHighlighter>(document(), path_);
     }
 
     void SetSyntaxColors(const SyntaxColors& colors)
@@ -867,6 +965,7 @@ public:
         ending_ = ending.isEmpty() ? QByteArray("\n") : ending.toByteArray();
         RestoreModel();
         moveCursor(QTextCursor::Start);
+        RefreshExtensionHighlight();
         return true;
     }
 
@@ -900,6 +999,7 @@ public:
         bom_ = encoding == Encoding::Utf8 && bom_;
         model_.MarkSaved();
         document()->setModified(false);
+        RefreshExtensionHighlight();
         return true;
     }
 
@@ -1289,6 +1389,7 @@ private:
     QByteArray ending_ = "\n";
     SyntaxColors syntaxColors_;
     std::unique_ptr<SourceHighlighter> highlighter_;
+    std::unique_ptr<ExtensionHighlighter> extensionHighlighter_;
 };
 
 class Window : public QMainWindow {
@@ -2407,6 +2508,12 @@ private:
             mixed.SelectRectangle({1, 1, 8, 10}) != QStringLiteral("🌸") ||
             mixed.SelectRectangle({1, 1, 10, 11}) != QStringLiteral("e\u0301"))
             return FailFileTest("rectangle columns and complete character boundaries", {});
+        QTextDocument python;
+        python.setPlainText(QStringLiteral("def example():\\n    return 42"));
+        ExtensionHighlighter pythonSyntax(&python, QStringLiteral("example.py"));
+        pythonSyntax.rehighlight();
+        if (python.firstBlock().layout()->formats().isEmpty())
+            return FailFileTest("Python extension highlight", {});
         Editor source;
         source.insertPlainText(QStringLiteral("int value = 1; // comment"));
         source.SetHighlight(true);
@@ -3067,6 +3174,7 @@ private:
         view->SetRectangleMode(rectangleAction_->isChecked());
         view->SetSyntaxColors(ReadSyntaxColors());
         view->SetHighlight(syntaxAction_->isChecked());
+        view->RefreshExtensionHighlight();
         const int index = tabs_->addTab(view, {});
         auto updateTitle = [this, view, untitled] {
             const int tab = tabs_->indexOf(view);

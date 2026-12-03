@@ -1,0 +1,1653 @@
+{
+  "languages": {
+    "CssHighlighter": {
+      "rules": [
+        {
+          "pattern": "[.#]?[A-Za-z][A-Za-z0-9_\\-]*\\s*(?=\\{)",
+          "color": "#000080",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "[A-Za-z\\-]+(?=\\s*:)",
+          "color": "#7d4726",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": ":\\s*[^;{}\\n]+",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "#[0-9A-Fa-f]{3,6}\\b",
+          "color": "#9b2393",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\b\\d+(\\.\\d+)?(px|em|rem|%|vh|vw|pt|ex|ch|vmin|vmax)?\\b",
+          "color": "#1c00cf",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "@[A-Za-z\\-]+",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        }
+      ],
+      "multi": {
+        "start": "/\\*",
+        "end": "\\*/",
+        "color": "#3f7f5f",
+        "bold": false,
+        "italic": true
+      }
+    },
+    "PythonHighlighter": {
+      "rules": [
+        {
+          "pattern": "\\bFalse\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bNone\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bTrue\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\band\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bas\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bassert\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\basync\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bawait\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bbreak\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bclass\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bcontinue\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdef\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdel\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\belif\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\belse\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bexcept\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfinally\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfor\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfrom\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bglobal\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bif\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bimport\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bin\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bis\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\blambda\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bnonlocal\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bnot\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bor\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bpass\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\braise\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\breturn\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\btry\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bwhile\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bwith\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\byield\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bself\\b",
+          "color": "#9b2393",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\b[A-Z][A-Za-z0-9_]*\\b",
+          "color": "#5c2699",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\b\\d+(\\.\\d+)?\\b",
+          "color": "#1c00cf",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\\"\\\"\\\".*?\\\"\\\"\\\"",
+          "color": "#3f7f5f",
+          "bold": false,
+          "italic": true
+        },
+        {
+          "pattern": "\\'\\'\\'.*?\\'\\'\\'",
+          "color": "#3f7f5f",
+          "bold": false,
+          "italic": true
+        },
+        {
+          "pattern": "\\\"[^\\\"\\\\]*(\\\\.[^\\\"\\\\]*)*\\\"",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\'[^\\'\\\\]*(\\\\.[^\\'\\\\]*)*\\'",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "@[A-Za-z_][A-Za-z0-9_]*",
+          "color": "#646464",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "#[^\\n]*",
+          "color": "#3f7f5f",
+          "bold": false,
+          "italic": true
+        }
+      ],
+      "multi": null
+    },
+    "JsHighlighter": {
+      "rules": [
+        {
+          "pattern": "\\bbreak\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bcase\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bcatch\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bclass\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bconst\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bcontinue\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdebugger\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdefault\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdelete\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdo\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\belse\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bexport\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bextends\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfinally\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfor\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfunction\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bif\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bimport\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bin\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\binstanceof\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\blet\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bnew\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bof\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\breturn\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bstatic\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bsuper\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bswitch\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bthis\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bthrow\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\btry\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\btypeof\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bvar\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bvoid\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bwhile\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bwith\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\byield\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\basync\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bawait\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfrom\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bas\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\b(true|false|null|undefined|NaN|Infinity)\\b",
+          "color": "#9b2393",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\b\\d+(\\.\\d+)?\\b",
+          "color": "#1c00cf",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "`[^`]*`",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\\"[^\\\"\\\\]*(\\\\.[^\\\"\\\\]*)*\\\"",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\'[^\\'\\\\]*(\\\\.[^\\'\\\\]*)*\\'",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "//[^\\n]*",
+          "color": "#3f7f5f",
+          "bold": false,
+          "italic": true
+        }
+      ],
+      "multi": {
+        "start": "/\\*",
+        "end": "\\*/",
+        "color": "#3f7f5f",
+        "bold": false,
+        "italic": true
+      }
+    },
+    "RustHighlighter": {
+      "rules": [
+        {
+          "pattern": "\\bas\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\basync\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bawait\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bbreak\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bconst\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bcontinue\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bcrate\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdyn\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\belse\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\benum\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bextern\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfalse\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfn\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfor\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bif\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bimpl\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bin\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\blet\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bloop\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bmatch\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bmod\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bmove\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bmut\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bpub\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bref\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\breturn\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bself\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bSelf\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bstatic\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bstruct\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bsuper\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\btrait\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\btrue\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\btype\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bunsafe\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\buse\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bwhere\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bwhile\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\b[A-Z][A-Za-z0-9_]*\\b",
+          "color": "#5c2699",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "'[A-Za-z_][A-Za-z0-9_]*\\b",
+          "color": "#9b2393",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\b\\d+(\\.\\d+)?([uif]\\d+)?\\b",
+          "color": "#1c00cf",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\\"[^\\\"\\\\]*(\\\\.[^\\\"\\\\]*)*\\\"",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "#\\[.*?\\]",
+          "color": "#646464",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "//[^\\n]*",
+          "color": "#3f7f5f",
+          "bold": false,
+          "italic": true
+        }
+      ],
+      "multi": {
+        "start": "/\\*",
+        "end": "\\*/",
+        "color": "#3f7f5f",
+        "bold": false,
+        "italic": true
+      }
+    },
+    "CHighlighter": {
+      "rules": [
+        {
+          "pattern": "\\bauto\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bbreak\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bcase\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bchar\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bconst\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bcontinue\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdefault\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdo\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdouble\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\belse\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\benum\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bextern\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfloat\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfor\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bgoto\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bif\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\binline\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bint\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\blong\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bregister\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\brestrict\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\breturn\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bshort\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bsigned\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bsizeof\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bstatic\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bstruct\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bswitch\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\btypedef\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bunion\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bunsigned\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bvoid\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bvolatile\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bwhile\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bclass\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bnamespace\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\btemplate\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\btypename\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bpublic\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bprivate\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bprotected\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bvirtual\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\boverride\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bnew\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdelete\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\btry\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bcatch\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bthrow\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bnullptr\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bbool\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\btrue\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfalse\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\busing\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bexplicit\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\boperator\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfriend\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfinal\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bnoexcept\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bconstexpr\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bauto\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "#\\s*[A-Za-z]+[^\\n]*",
+          "color": "#7f0000",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\b[A-Z_][A-Z0-9_]{2,}\\b",
+          "color": "#9b2393",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\b\\d+(\\.\\d+)?([uUlLfF]+)?\\b",
+          "color": "#1c00cf",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\\"[^\\\"\\\\]*(\\\\.[^\\\"\\\\]*)*\\\"",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\'[^\\'\\\\]*(\\\\.[^\\'\\\\]*)*\\'",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "//[^\\n]*",
+          "color": "#3f7f5f",
+          "bold": false,
+          "italic": true
+        }
+      ],
+      "multi": {
+        "start": "/\\*",
+        "end": "\\*/",
+        "color": "#3f7f5f",
+        "bold": false,
+        "italic": true
+      }
+    },
+    "ShellHighlighter": {
+      "rules": [
+        {
+          "pattern": "\\bif\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bthen\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\belse\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\belif\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfi\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfor\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bwhile\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdo\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdone\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bcase\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\besac\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bin\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bfunction\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\breturn\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bexport\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\blocal\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\breadonly\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bdeclare\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\btypeset\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bunset\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bshift\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bbreak\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bcontinue\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bexit\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\btrap\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\beval\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\bexec\\b",
+          "color": "#0000cc",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\$\\{?[A-Za-z_][A-Za-z0-9_]*\\}?",
+          "color": "#9b2393",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\$\\d+|\\$[@*#?$!-]",
+          "color": "#9b2393",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\\"[^\\\"]*\\\"",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\'[^\\']*\\'",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "`[^`]*`",
+          "color": "#7d4726",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "#[^\\n]*",
+          "color": "#3f7f5f",
+          "bold": false,
+          "italic": true
+        }
+      ],
+      "multi": null
+    },
+    "JsonHighlighter": {
+      "rules": [
+        {
+          "pattern": "\\\"[^\\\"]*\\\"\\s*:",
+          "color": "#7d4726",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": ":\\s*\\\"[^\\\"]*\\\"",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\b(true|false|null)\\b",
+          "color": "#9b2393",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\b-?\\d+(\\.\\d+)?([eE][+-]?\\d+)?\\b",
+          "color": "#1c00cf",
+          "bold": false,
+          "italic": false
+        }
+      ],
+      "multi": null
+    },
+    "HtmlHighlighter": {
+      "rules": [
+        {
+          "pattern": "<[!/]?[A-Za-z][A-Za-z0-9]*",
+          "color": "#000080",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "/?>",
+          "color": "#000080",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\b[A-Za-z\\-]+(?=\\s*=)",
+          "color": "#7d4726",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\\"[^\\\"]*\\\"",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "\\'[^\\']*\\'",
+          "color": "#2a00ff",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "&[A-Za-z]+;|&#\\d+;",
+          "color": "#9b2393",
+          "bold": false,
+          "italic": false
+        }
+      ],
+      "multi": {
+        "start": "<!--",
+        "end": "-->",
+        "color": "#3f7f5f",
+        "bold": false,
+        "italic": true
+      }
+    },
+    "MarkdownHighlighter": {
+      "rules": [
+        {
+          "pattern": "^#{1,6}\\s+[^\\n]*",
+          "color": "#000080",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\*\\*[^*]+\\*\\*",
+          "color": "#000000",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\*[^*]+\\*",
+          "color": "#000000",
+          "bold": false,
+          "italic": true
+        },
+        {
+          "pattern": "`[^`]+`",
+          "color": "#c7254e",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "^\\s*[-*+]\\s",
+          "color": "#7d4726",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "^\\s*\\d+\\.\\s",
+          "color": "#7d4726",
+          "bold": true,
+          "italic": false
+        },
+        {
+          "pattern": "\\[([^\\]]+)\\]\\(([^)]+)\\)",
+          "color": "#0000cc",
+          "bold": false,
+          "italic": false
+        },
+        {
+          "pattern": "^>\\s+[^\\n]*",
+          "color": "#3f7f5f",
+          "bold": false,
+          "italic": true
+        },
+        {
+          "pattern": "^---+$|^===+$",
+          "color": "#aaaaaa",
+          "bold": false,
+          "italic": false
+        }
+      ],
+      "multi": null
+    }
+  },
+  "extensions": {
+    ".py": "PythonHighlighter",
+    ".js": "JsHighlighter",
+    ".ts": "JsHighlighter",
+    ".jsx": "JsHighlighter",
+    ".tsx": "JsHighlighter",
+    ".mjs": "JsHighlighter",
+    ".html": "HtmlHighlighter",
+    ".htm": "HtmlHighlighter",
+    ".css": "CssHighlighter",
+    ".scss": "CssHighlighter",
+    ".sass": "CssHighlighter",
+    ".c": "CHighlighter",
+    ".h": "CHighlighter",
+    ".cpp": "CHighlighter",
+    ".cc": "CHighlighter",
+    ".cxx": "CHighlighter",
+    ".hpp": "CHighlighter",
+    ".rs": "RustHighlighter",
+    ".json": "JsonHighlighter",
+    ".md": "MarkdownHighlighter",
+    ".markdown": "MarkdownHighlighter",
+    ".sh": "ShellHighlighter",
+    ".bash": "ShellHighlighter",
+    ".zsh": "ShellHighlighter"
+  }
+}
