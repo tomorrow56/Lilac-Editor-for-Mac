@@ -69,7 +69,7 @@ Cocoaでの自動テストで、UTF-8 BOMとCRLFの保持、保存地点に対�
 ## Phase 5・6の機能
 
 - File → Open はUTF-8、Open as CP932 はWindows-31Jとして開きます。すでに開いているファイルは、別の文字コードを選ぶと読み込み直せます。Save As UTF-8／CP932 では出力の文字コードを指定できます。CP932で往復変換できない文字がある場合は、保存先のファイルを作る前にエラーを出します。
-- Search → Find and Replace（⌘F）は、文書内の前方・後方検索、大小文字指定、個別置換、全置換を扱います。全置換は1回でUndoできます。
+- 検索メニューの「検索…」（⌘F）と「置換…」（⌘R）で、文書内の前方・後方検索、大小文字指定、個別置換、全置換を扱います。全置換は1回でUndoできます。
 - **検索 → Grep…** では、検索文字列と開始フォルダを指定し、「サブフォルダを含める」で検索範囲を選べます。結果は新しいタブにファイルパス・行番号・一致行の形式で表示します。入力はUTF-8を試し、デコードできない場合はCP932を試します。検索を中止した場合は途中結果を表示します。
 - 編集ビューの左側に論理行番号を表示します。
 - Cocoaの自動テストでは、CP932の波ダッシュ周辺・丸数字・拡張文字、CP932で保存できない絵文字、検索と置換のUndo、およびGrepの文字コード処理と行番号を確認します。標準日本語IMEの候補操作と再変換の手動確認は残っています。
@@ -136,3 +136,11 @@ GitHub ReleasesのARM64用DMGにはQt 6.11.3を同梱しています。macOSの�
 最後に記録したマクロは起動中のみ保持します。PythonやWindows版マクロの実行環境、マクロファイルの読み書きは今後の検討対象です。
 
 macOSの文字ビューアは **編集 → 絵文字と記号…** または **Control＋Command＋Space** で開けます。ウインドウ内と画面上部の両方にメニューがあります。
+
+## 上流の操作との互換性
+
+「検索」メニューは上流のコマンド構成に合わせて、検索、次を検索、前を検索、置換、Grep、指定行へジャンプを個別に用意しています。F3／Shift＋F3は現在の検索条件で移動します。上流のCtrl＋F／R／G／Jに対応するmacOSのキーは⌘F／R／G／Jです。実際にF3を送るには、Macのキーボード設定によってfnが必要です。
+
+ツールバーの検索欄はReturnで検索を実行します。ステータスバーに論理行、桁、保存時の文字コード、改行コードを表示します。ツールバーとステータスバーは「表示」メニューから切り替えられます。構成の参照元は上流の [CKeyBind.cpp](https://github.com/sakura-editor/sakura/blob/bafb739aff8858ca131d2e5f29f365b764249168/sakura_core/func/CKeyBind.cpp)、[CMainToolBar.cpp](https://github.com/sakura-editor/sakura/blob/bafb739aff8858ca131d2e5f29f365b764249168/sakura_core/window/CMainToolBar.cpp)、[CMainStatusBar.cpp](https://github.com/sakura-editor/sakura/blob/bafb739aff8858ca131d2e5f29f365b764249168/sakura_core/window/CMainStatusBar.cpp) です。
+
+macOSの **絵文字と記号** と **文章作成ツール（Writing Tools）** は、このアプリの独自拡張として編集メニューに残します。

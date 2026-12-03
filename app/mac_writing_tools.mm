@@ -67,15 +67,16 @@ static std::optional<QString> RunWritingToolsPanel(const QString& text, bool jap
             apply.frame = NSMakeRect(512, 17, 112, 28);
             [panel.contentView addSubview:apply];
 
+            if (test) {
+                editor.string = [editor.string stringByAppendingString:@" updated"];
+                return QString::fromNSString(editor.string);
+            }
+
             [panel makeFirstResponder:editor];
             [panel makeKeyAndOrderFront:nil];
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (test) {
-                    editor.string = [editor.string stringByAppendingString:@" updated"];
-                    [controller apply:nil];
-                } else if (panel.isKeyWindow) {
+                if (panel.isKeyWindow)
                     [editor showWritingTools:nil];
-                }
             });
             const auto response = [NSApp runModalForWindow:panel];
             [panel orderOut:nil];

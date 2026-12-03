@@ -23,6 +23,8 @@
 #include <QStyle>
 #include <QSyntaxHighlighter>
 #include <QTabBar>
+#include <QToolBar>
+#include <QInputDialog>
 #include <QVariantMap>
 #include <QTextLayout>
 #include <QCloseEvent>
@@ -454,6 +456,50 @@ public:
             range.insertText(updated);
         setTextCursor(range);
         return true;
+    }
+
+    void GoToLine(int line)
+    {
+        const auto block = document()->findBlockByNumber(line - 1);
+        if (block.isValid()) {
+            ClearMouseRectangle();
+            setTextCursor(QTextCursor(block));
+            ensureCursorVisible();
+        }
+    }
+
+    int CurrentColumn() const
+    {
+        const auto cursor = textCursor();
+        const auto cell = QFontMetricsF(font()).horizontalAdvance(u' ');
+        if (cell <= 0)
+            return 1;
+        if (const auto* cached = cursor.block().layout(); cached && cached->lineCount() == 1) {
+            const auto line = cached->lineAt(0);
+            return qRound((line.cursorToX(cursor.positionInBlock()) - line.cursorToX(0)) / cell) + 1;
+        }
+        const auto row = cursor.block().text();
+        QTextLayout layout(row, font());
+        QTextOption option;
+        option.setTabStopDistance(tabStopDistance());
+        layout.setTextOption(option);
+        layout.beginLayout();
+        auto line = layout.createLine();
+        if (line.isValid())
+            line.setLineWidth(std::numeric_limits<int>::max());
+        layout.endLayout();
+        if (!line.isValid())
+            return 1;
+        return qRound(line.cursorToX(cursor.positionInBlock()) / cell) + 1;
+    }
+
+    QString LineEnding() const
+    {
+        if (ending_ == "\r\n")
+            return QStringLiteral("CRLF");
+        if (ending_ == "\r")
+            return QStringLiteral("CR");
+        return QStringLiteral("LF");
     }
 
     bool Find(const QString& term, bool backwards, Qt::CaseSensitivity sensitivity)
@@ -1039,8 +1085,19 @@ public:
         Register("rectangleByNumbers",
                  edit->addAction(tr("Rectangle by Line and Column…"), this, &Window::ShowRectangle));
         auto* search = menuBar()->addMenu(tr("&Search"));
-        Register("find", search->addAction(tr("&Find and Replace…"), QKeySequence::Find, this, &Window::ShowSearch));
-        Register("grep", search->addAction(tr("&Grep…"), this, &Window::ShowGrep));
+        // Upstream CKeyBind.cpp binds F3 / Shift+F3 and Ctrl+F/R/G/J.
+        Register("find", search->addAction(tr("&Find…"), QKeySequence::Find, this, [this] { ShowSearch(false); }));
+        Register("findNext", search->addAction(tr("Find &Next"), QKeySequence(Qt::Key_F3),
+                                              this, [this] { RepeatSearch(false); }));
+        Register("findPrevious", search->addAction(tr("Find &Previous"),
+            QKeySequence(Qt::SHIFT | Qt::Key_F3), this, [this] { RepeatSearch(true); }));
+        Register("replace", search->addAction(tr("&Replace…"), QKeySequence(Qt::CTRL | Qt::Key_R),
+                                             this, [this] { ShowSearch(true); }));
+        search->addSeparator();
+        Register("grep", search->addAction(tr("&Grep…"), QKeySequence(Qt::CTRL | Qt::Key_G),
+                                          this, &Window::ShowGrep));
+        Register("goToLine", search->addAction(tr("Go to &Line…"), QKeySequence(Qt::CTRL | Qt::Key_J),
+                                              this, &Window::ShowGoToLine));
         auto* macro = menuBar()->addMenu(tr("&Macro"));
         beginMacroAction_ = macro->addAction(tr("Start Recording"), this, &Window::StartMacro);
         stopMacroAction_ = macro->addAction(tr("Stop Recording"), this, &Window::StopMacro);
@@ -1079,6 +1136,24 @@ public:
         syntaxAction_ = syntax;
         Register("syntax", syntax);
         Register("syntaxColors", view->addAction(tr("C++ Syntax Colors…"), this, &Window::ConfigureSyntaxColors));
+        auto* toolbarVisible = view->addAction(tr("Show Toolbar"));
+        toolbarVisible->setCheckable(true);
+        toolbarVisible->setChecked(settings_.value("view/toolbar", true).toBool());
+        auto* statusVisible = view->addAction(tr("Show Status Bar"));
+        statusVisible->setCheckable(true);
+        statusVisible->setChecked(settings_.value("view/statusBar", true).toBool());
+        Register("toolBar", toolbarVisible);
+        Register("statusBar", statusVisible);
+        BuildToolBar(toolbarVisible);
+        positionStatus_ = new QLabel(this);
+        positionStatus_->setObjectName(QStringLiteral("documentPosition"));
+        statusBar()->addPermanentWidget(positionStatus_);
+        statusBar()->setVisible(statusVisible->isChecked());
+        connect(statusVisible, &QAction::toggled, this, [this](bool visible) {
+            settings_.setValue("view/statusBar", visible);
+            statusBar()->setVisible(visible);
+        });
+        connect(tabs_, &QTabWidget::currentChanged, this, [this] { UpdateDocumentStatus(); });
         view->addSeparator();
         auto* preferences = view->addAction(tr("Preferences…"), QKeySequence::Preferences,
                                             this, &Window::ShowPreferences);
@@ -1530,8 +1605,8 @@ private:
             return;
         }
         if (!rectangleAction_->isChecked()) {
-            if (statusBar()->isVisible())
-                statusBar()->hide();
+            statusBar()->clearMessage();
+            statusBar()->setVisible(settings_.value("view/statusBar", true).toBool());
             return;
         }
         statusBar()->show();
@@ -1553,7 +1628,9 @@ private:
             {"&Undo","元に戻す"},{"&Redo","やり直す"},{"Cu&t","切り取り"},{"&Copy","コピー"},
             {"&Paste","貼り付け"},{"Mouse Rectangle Selection","マウスで矩形選択"},
             {"Rectangle by Line and Column…","矩形範囲を数値で指定…"},
-            {"&Find and Replace…","検索・置換…"},{"&Grep…","Grep…"},
+            {"&Find…","検索…"},{"Find &Next","次を検索"},{"Find &Previous","前を検索"},
+            {"&Replace…","置換…"},{"Go to &Line…","指定行へジャンプ…"},{"&Grep…","Grep…"},
+            {"Show Toolbar","ツールバーを表示"},{"Show Status Bar","ステータスバーを表示"},
             {"Show &Line Numbers","行番号を表示"},{"Wrap Long Lines","長い行を折り返す"},
             {"C++ Syntax Highlighting","C++構文を色分け"},{"Configure Function Keys…","ファンクションキー設定…"},
             {"Menu Language","メニュー言語"},{"Preferences…","設定…"},
@@ -1568,6 +1645,9 @@ private:
             }
         }
         RefreshRecentMenu(japanese);
+        if (searchBox_)
+            searchBox_->setPlaceholderText(japanese ? QStringLiteral("検索文字列") : QStringLiteral("Search"));
+        UpdateDocumentStatus();
     }
 
     static void TranslateAction(QAction* action, const QHash<QString, QString>& labels, bool japanese)
@@ -1615,6 +1695,13 @@ private:
         alternateActions_.fill(nullptr);
         for (const auto& command : commands_) {
             auto keys = command.standard;
+            if (useFKeys) {
+                for (int key = 1; key <= 20; ++key) {
+                    const auto configured = key == pendingKey ? pendingCommand : settings_.value(FunctionKeyPath(key)).toString();
+                    if (!configured.isEmpty() && configured != command.id)
+                        keys.removeAll(QKeySequence(Qt::Key_F1 + key - 1));
+                }
+            }
             const auto custom = QKeySequence::fromString(
                 settings_.value(QStringLiteral("keyBindings/") + command.id).toString(),
                 QKeySequence::PortableText);
@@ -2031,6 +2118,21 @@ private:
 
     bool SearchSmokeTest()
     {
+        NewTab();
+        auto& active = Current();
+        active.SetGeneratedText(QStringLiteral("one\n二\none"));
+        active.GoToLine(2);
+        if (active.CurrentLine() != 2 || active.CurrentColumn() != 1 ||
+            !positionStatus_->text().contains(QStringLiteral("2")))
+            return FailFileTest("logical line jump and status bar", QStringLiteral("%1:%2 %3").arg(active.CurrentLine()).arg(active.CurrentColumn()).arg(positionStatus_->text()));
+        lastSearch_ = QStringLiteral("one");
+        RepeatSearch(false);
+        if (active.CurrentLine() != 3)
+            return FailFileTest("repeat search forward", {});
+        RepeatSearch(true);
+        if (active.CurrentLine() != 1)
+            return FailFileTest("repeat search backward", {});
+        CloseTab(tabs_->currentIndex());
         Editor view;
         view.insertPlainText(QStringLiteral("桜 abc\nABC 桜"));
         view.moveCursor(QTextCursor::Start);
@@ -2048,45 +2150,141 @@ private:
         return true;
     }
 
-    void ShowSearch()
+    void BuildToolBar(QAction* visible)
     {
+        auto* bar = new QToolBar(this);
+        bar->setObjectName(QStringLiteral("editorToolBar"));
+        bar->setMovable(false);
+        bar->setFloatable(false);
+        bar->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        addToolBar(Qt::TopToolBarArea, bar);
+        for (const auto id : {"new", "open", "save", "", "cut", "copy", "paste", "",
+                              "undo", "redo", "", "find", "replace", "grep"}) {
+            if (!*id) {
+                bar->addSeparator();
+                continue;
+            }
+            const auto action = std::find_if(commands_.cbegin(), commands_.cend(), [id](const Command& command) {
+                return command.id == QString::fromLatin1(id);
+            });
+            if (action != commands_.cend())
+                bar->addAction(action->action);
+        }
+        searchBox_ = new QLineEdit(bar);
+        searchBox_->setClearButtonEnabled(true);
+        searchBox_->setMaximumWidth(220);
+        bar->addWidget(searchBox_);
+        connect(searchBox_, &QLineEdit::returnPressed, this, [this] {
+            if (searchBox_->text().isEmpty())
+                return;
+            lastSearch_ = searchBox_->text();
+            RepeatSearch(false);
+            Current().setFocus();
+        });
+        bar->setVisible(visible->isChecked());
+        connect(visible, &QAction::toggled, this, [this, bar](bool show) {
+            settings_.setValue("view/toolbar", show);
+            bar->setVisible(show);
+        });
+    }
+
+    void UpdateDocumentStatus()
+    {
+        if (!positionStatus_ || !tabs_->currentWidget())
+            return;
+        auto& view = Current();
+        const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+        const auto encoding = view.FileEncoding() == Encoding::Utf8 ? QStringLiteral("UTF-8") : QStringLiteral("CP932");
+        positionStatus_->setText((japanese ? QStringLiteral("%1行 %2桁    %3    %4")
+                                            : QStringLiteral("Line %1, Col %2    %3    %4"))
+            .arg(view.CurrentLine()).arg(view.CurrentColumn()).arg(encoding, view.LineEnding()));
+    }
+
+    void ShowGoToLine()
+    {
+        const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+        bool accepted = false;
+        const auto line = QInputDialog::getInt(this,
+            japanese ? QStringLiteral("指定行へジャンプ") : QStringLiteral("Go to Line"),
+            japanese ? QStringLiteral("論理行番号") : QStringLiteral("Logical line number"),
+            Current().CurrentLine(), 1, Current().LineCount(), 1, &accepted);
+        if (accepted)
+            Current().GoToLine(line);
+    }
+
+    void RepeatSearch(bool backwards)
+    {
+        if (lastSearch_.isEmpty()) {
+            ShowSearch(false);
+            return;
+        }
+        const auto found = Current().Find(lastSearch_, backwards, searchCase_);
+        if (!found) {
+            const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+            statusBar()->showMessage(japanese ? QStringLiteral("見つかりませんでした") : QStringLiteral("No match"), 2800);
+        }
+    }
+
+    void ShowSearch(bool replaceMode)
+    {
+        const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+        const auto label = [japanese](const char* en, const char* ja) {
+            return QString::fromUtf8(japanese ? ja : en);
+        };
         QDialog dialog(this);
-        dialog.setWindowTitle(tr("Find and Replace"));
+        dialog.setWindowTitle(replaceMode ? label("Replace", "置換") : label("Find", "検索"));
         QFormLayout layout(&dialog);
-        QLineEdit query;
+        QLineEdit query(lastSearch_);
+        query.selectAll();
         QLineEdit replacement;
-        QCheckBox matchCase(tr("Match case"));
+        QCheckBox matchCase(label("Match case", "大文字・小文字を区別する"));
+        matchCase.setChecked(searchCase_ == Qt::CaseSensitive);
         QLabel result;
-        layout.addRow(tr("Find"), &query);
-        layout.addRow(tr("Replace with"), &replacement);
+        layout.addRow(label("Search text", "検索文字列"), &query);
+        if (replaceMode)
+            layout.addRow(label("Replace with", "置換後の文字列"), &replacement);
         layout.addRow(&matchCase);
         layout.addRow(&result);
         auto* buttons = new QHBoxLayout;
         layout.addRow(buttons);
-        const auto sensitivity = [&] {
-            return matchCase.isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        const auto updateSearch = [&] {
+            lastSearch_ = query.text();
+            searchCase_ = matchCase.isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
+            searchBox_->setText(lastSearch_);
         };
-        auto* previous = new QPushButton(tr("Previous"), &dialog);
-        auto* next = new QPushButton(tr("Next"), &dialog);
-        auto* replace = new QPushButton(tr("Replace"), &dialog);
-        auto* replaceAll = new QPushButton(tr("Replace All"), &dialog);
-        for (auto* button : {previous, next, replace, replaceAll})
-            buttons->addWidget(button);
+        auto* previous = new QPushButton(label("Find Previous", "前を検索"), &dialog);
+        auto* next = new QPushButton(label("Find Next", "次を検索"), &dialog);
+        buttons->addWidget(previous);
+        buttons->addWidget(next);
         next->setDefault(true);
         const auto find = [&](bool backwards) {
-            result.setText(Current().Find(query.text(), backwards, sensitivity()) ?
-                           tr("Match found") : tr("No match"));
+            updateSearch();
+            const bool found = Current().Find(lastSearch_, backwards, searchCase_);
+            result.setText(found ? label("Match found", "見つかりました") : label("No match", "見つかりませんでした"));
+            if (found && !replaceMode)
+                dialog.accept();
         };
         connect(previous, &QPushButton::clicked, &dialog, [&] { find(true); });
         connect(next, &QPushButton::clicked, &dialog, [&] { find(false); });
-        connect(replace, &QPushButton::clicked, &dialog, [&] {
-            result.setText(Current().ReplaceMatch(query.text(), replacement.text(), sensitivity()) ?
-                           tr("Replaced one match") : tr("No match"));
-        });
-        connect(replaceAll, &QPushButton::clicked, &dialog, [&] {
-            const auto count = Current().ReplaceAll(query.text(), replacement.text(), sensitivity());
-            result.setText(tr("Replaced %1 matches").arg(count));
-        });
+        if (replaceMode) {
+            auto* replace = new QPushButton(label("Replace", "置換"), &dialog);
+            auto* replaceAll = new QPushButton(label("Replace All", "すべて置換"), &dialog);
+            buttons->addWidget(replace);
+            buttons->addWidget(replaceAll);
+            connect(replace, &QPushButton::clicked, &dialog, [&] {
+                updateSearch();
+                result.setText(Current().ReplaceMatch(lastSearch_, replacement.text(), searchCase_) ?
+                    label("Replaced one match", "1件を置換しました") : label("No match", "見つかりませんでした"));
+            });
+            connect(replaceAll, &QPushButton::clicked, &dialog, [&] {
+                updateSearch();
+                const auto count = Current().ReplaceAll(lastSearch_, replacement.text(), searchCase_);
+                result.setText(label("Replaced %1 matches", "%1件を置換しました").arg(count));
+            });
+        }
+        auto* close = new QPushButton(label("Close", "閉じる"), &dialog);
+        buttons->addWidget(close);
+        connect(close, &QPushButton::clicked, &dialog, &QDialog::reject);
         dialog.exec();
     }
 
@@ -2445,6 +2643,7 @@ private:
             tabs_->setTabIcon(tab, style()->standardIcon(QStyle::SP_FileIcon));
             tabs_->setTabToolTip(tab, view->Path());
         };
+        connect(view, &QPlainTextEdit::cursorPositionChanged, this, &Window::UpdateDocumentStatus);
         connect(view->document(), &QTextDocument::modificationChanged, this, updateTitle);
         connect(view, &QWidget::windowTitleChanged, this, updateTitle);
         updateTitle();
@@ -2642,6 +2841,7 @@ private:
             const auto encoding = Current().FileEncoding();
             utf8EncodingAction_->setChecked(encoding == Encoding::Utf8);
             cp932EncodingAction_->setChecked(encoding == Encoding::Cp932);
+            UpdateDocumentStatus();
         }
     }
 
@@ -2694,6 +2894,10 @@ private:
 #ifdef Q_OS_MAC
     std::unique_ptr<QMenuBar> nativeMenu_;
 #endif
+    QLabel* positionStatus_ = nullptr;
+    QLineEdit* searchBox_ = nullptr;
+    QString lastSearch_;
+    Qt::CaseSensitivity searchCase_ = Qt::CaseInsensitive;
     QTabWidget* tabs_ = new QTabWidget;
     int nextTab_ = 1;
 };
