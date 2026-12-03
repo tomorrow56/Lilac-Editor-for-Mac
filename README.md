@@ -144,3 +144,7 @@ macOSの文字ビューアは **編集 → 絵文字と記号…** または **C
 ツールバーの検索欄はReturnで検索を実行します。ステータスバーに論理行、桁、保存時の文字コード、改行コードを表示します。ツールバーとステータスバーは「表示」メニューから切り替えられます。構成の参照元は上流の [CKeyBind.cpp](https://github.com/sakura-editor/sakura/blob/bafb739aff8858ca131d2e5f29f365b764249168/sakura_core/func/CKeyBind.cpp)、[CMainToolBar.cpp](https://github.com/sakura-editor/sakura/blob/bafb739aff8858ca131d2e5f29f365b764249168/sakura_core/window/CMainToolBar.cpp)、[CMainStatusBar.cpp](https://github.com/sakura-editor/sakura/blob/bafb739aff8858ca131d2e5f29f365b764249168/sakura_core/window/CMainStatusBar.cpp) です。
 
 macOSの **絵文字と記号** と **文章作成ツール（Writing Tools）** は、このアプリの独自拡張として編集メニューに残します。
+
+Grep結果タブでは、結果行のReturnキーまたはダブルクリックで元ファイルを該当行に開けます。すでに開いているファイルはそのタブへ移動します。結果テキストを編集すると、そのタブのジャンプ情報は解除されます。Returnによる移動は上流の [CEditView_Cmdgrep.cpp](https://github.com/sakura-editor/sakura/blob/bafb739aff8858ca131d2e5f29f365b764249168/sakura_core/view/CEditView_Cmdgrep.cpp) を参照しています。
+
+矩形編集は上流の [CNativeW::GetKetaOfChar](https://github.com/sakura-editor/sakura/blob/bafb739aff8858ca131d2e5f29f365b764249168/sakura_core/mem/CNativeW.cpp#L266) と [CLayoutMgr::LayoutToLogicEx](https://github.com/sakura-editor/sakura/blob/bafb739aff8858ca131d2e5f29f365b764249168/sakura_core/doc/layout/CLayoutMgr.cpp#L932) を参考に、半角カナを1桁、補助平面の文字を2桁として扱い、タブや全角文字の途中を境界にしたときは直前の文字境界を使用します。結合文字も1つの書記素として扱います。フォント依存の幅や折り返し時の表示行単位の操作には、上流との違いが残ります。

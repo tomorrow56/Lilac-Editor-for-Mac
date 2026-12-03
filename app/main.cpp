@@ -60,6 +60,7 @@
 #include <QPaintEvent>
 #include <QResizeEvent>
 #include <QTextBlock>
+#include <QTextBoundaryFinder>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPlainTextEdit>
@@ -104,7 +105,13 @@ std::optional<QByteArray> Transcode(QByteArrayView input, const char* from, cons
     return output;
 }
 
-std::optional<QString> ReadGrepText(const QString& path)
+struct GrepHit {
+    QString path;
+    int line;
+    Encoding encoding;
+};
+
+std::optional<QString> ReadGrepText(const QString& path, Encoding* encoding = nullptr)
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
@@ -114,29 +121,44 @@ std::optional<QString> ReadGrepText(const QString& path)
         return std::nullopt;
     QStringDecoder decoder(QStringDecoder::Utf8, QStringDecoder::Flag::Stateless);
     QString text = decoder(bytes);
-    if (!decoder.hasError())
+    if (!decoder.hasError()) {
+        if (encoding)
+            *encoding = Encoding::Utf8;
         return text;
+    }
     if (bytes.startsWith("\xef\xbb\xbf"))
         return std::nullopt;
     const auto utf8 = Transcode(bytes, "CP932", "UTF-8");
     if (!utf8)
         return std::nullopt;
+    if (encoding)
+        *encoding = Encoding::Cp932;
     return QString::fromUtf8(*utf8);
 }
 
-QString GrepLines(QStringView text, const QString& path, const QString& term)
+QString GrepDisplayLine(QString text)
+{
+    return text.replace(u'\n', QStringLiteral("\\n")).replace(u'\r', QStringLiteral("\\r"))
+        .replace(QChar::ParagraphSeparator, QStringLiteral("\\u2029"))
+        .replace(QChar::LineSeparator, QStringLiteral("\\u2028"));
+}
+
+QString GrepLines(QStringView text, const QString& path, const QString& term,
+                  QList<GrepHit>* hits = nullptr, Encoding encoding = Encoding::Utf8)
 {
     QString results;
     qsizetype start = 0;
-    qsizetype lineNumber = 1;
+    int lineNumber = 1;
     while (start < text.size()) {
         auto end = start;
         while (end < text.size() && text[end] != u'\r' && text[end] != u'\n')
             ++end;
         const auto line = text.sliced(start, end - start);
         if (line.contains(term, Qt::CaseSensitive)) {
-            results += path + QLatin1Char(':') + QString::number(lineNumber) + QStringLiteral(": ");
-            results += line;
+            if (hits)
+                hits->append({path, lineNumber, encoding});
+            results += GrepDisplayLine(path) + QLatin1Char(':') + QString::number(lineNumber) + QStringLiteral(": ");
+            results += GrepDisplayLine(line.toString());
             results += QLatin1Char('\n');
         }
         start = end + 1;
@@ -250,8 +272,11 @@ public:
             const auto inserted = range.selectedText()
                 .replace(QChar::ParagraphSeparator, QLatin1Char('\n')).toStdU16String();
             try {
-                if (model_.Replace(offset, removed, inserted) && recordingOrigin_)
-                    recording_.edits.push_back({offset - *recordingOrigin_, static_cast<std::size_t>(removed), inserted});
+                if (model_.Replace(offset, removed, inserted)) {
+                    grepNavigation_ = {};
+                    if (recordingOrigin_)
+                        recording_.edits.push_back({offset - *recordingOrigin_, static_cast<std::size_t>(removed), inserted});
+                }
             } catch (const std::exception&) {
                 RestoreModel();
                 return;
@@ -456,6 +481,19 @@ public:
             range.insertText(updated);
         setTextCursor(range);
         return true;
+    }
+
+    void SetGrepNavigation(std::function<bool(int)> navigate)
+    {
+        grepNavigation_ = std::move(navigate);
+    }
+
+    bool ActivateGrepLine(int line)
+    {
+        if (!grepNavigation_)
+            return false;
+        const auto navigate = grepNavigation_;
+        return navigate(line);
     }
 
     void GoToLine(int line)
@@ -711,6 +749,16 @@ protected:
         QPlainTextEdit::mousePressEvent(event);
     }
 
+    void mouseDoubleClickEvent(QMouseEvent* event) override
+    {
+        if (event->button() == Qt::LeftButton &&
+            ActivateGrepLine(cursorForPosition(event->position().toPoint()).blockNumber() + 1)) {
+            event->accept();
+            return;
+        }
+        QPlainTextEdit::mouseDoubleClickEvent(event);
+    }
+
     void mouseMoveEvent(QMouseEvent* event) override
     {
         if (dragAnchor_) {
@@ -782,6 +830,11 @@ protected:
 
     void keyPressEvent(QKeyEvent* event) override
     {
+        if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) &&
+            ActivateGrepLine(CurrentLine())) {
+            event->accept();
+            return;
+        }
         if (mouseRectangle_) {
             switch (event->key()) {
             case Qt::Key_Control:
@@ -907,28 +960,42 @@ private:
 
     struct Bounds { int start; int end; int padding; };
 
+    // Based on CNativeW::GetKetaOfChar and CLayoutMgr::LayoutToLogicEx.
+    // The column stays before a wide character or tab until the entire cell is crossed.
     Bounds ColumnBounds(const QString& row, const Rectangle& rectangle) const
     {
-        const auto cell = QFontMetricsF(font()).horizontalAdvance(u' ');
-        if (row.isEmpty())
-            return {0, 0, rectangle.left - 1};
-        QTextLayout layout(row, font());
-        QTextOption option;
-        option.setTabStopDistance(tabStopDistance());
-        option.setWrapMode(QTextOption::NoWrap);
-        option.setTextDirection(Qt::LeftToRight);
-        layout.setTextOption(option);
-        layout.beginLayout();
-        auto line = layout.createLine();
-        line.setLineWidth(std::numeric_limits<int>::max());
-        layout.endLayout();
-        const auto left = (rectangle.left - 1) * cell;
-        const auto right = (rectangle.right - 1) * cell;
-        const auto start = line.xToCursor(left);
-        const auto end = line.xToCursor(right);
-        const auto beyond = left - line.naturalTextWidth();
-        return {std::min(start, end), std::max(start, end),
-                beyond > 0 && cell > 0 ? qCeil(beyond / cell) : 0};
+        const QFontMetricsF metrics(font());
+        const auto cell = metrics.horizontalAdvance(u' ');
+        const int tabWidth = cell > 0 ? std::max(1, qRound(tabStopDistance() / cell)) : 4;
+        const int left = rectangle.left - 1;
+        const int right = rectangle.right - 1;
+        int offsetLeft = 0;
+        int offsetRight = 0;
+        int column = 0;
+        QTextBoundaryFinder boundaries(QTextBoundaryFinder::Grapheme, row);
+        for (int start = 0; start < row.size() && column < right; ) {
+            const int end = static_cast<int>(boundaries.toNextBoundary());
+            if (end <= start)
+                break;
+            const QChar first = row.at(start);
+            int width = 1;
+            if (first == u'\t') {
+                width = tabWidth - column % tabWidth;
+            } else if (first.isHighSurrogate()) {
+                width = 2;
+            } else if (first.unicode() > 0x00a0 &&
+                       !(first.unicode() >= 0xff61 && first.unicode() <= 0xff9f) && cell > 0) {
+                const auto glyph = QStringView(row).sliced(start, end - start);
+                width = metrics.horizontalAdvance(glyph.toString()) >= cell * 1.5 ? 2 : 1;
+            }
+            column += width;
+            if (column <= left)
+                offsetLeft = end;
+            if (column <= right)
+                offsetRight = end;
+            start = end;
+        }
+        return {offsetLeft, offsetRight, std::max(0, left - column)};
     }
 
     void ResizeGutter()
@@ -964,6 +1031,7 @@ private:
 
     void RestoreModel()
     {
+        grepNavigation_ = {};
         const auto position = textCursor().position();
         {
             const QScopedValueRollback restoring(restoring_, true);
@@ -978,6 +1046,7 @@ private:
 
     LineNumberArea gutter_{this, [this](const QRect& rect) { PaintGutter(rect); }};
     sakura::Document model_;
+    std::function<bool(int)> grepNavigation_;
     std::optional<int> recordingOrigin_;
     sakura::EditMacro recording_;
     bool rectangleMode_ = false;
@@ -1306,7 +1375,7 @@ public:
             return false;
         CloseTab(tabs_->currentIndex());
         return &Current() == &first && first.toPlainText() == QStringLiteral("桜\nABC") &&
-            MacroSmokeTest() && GrepFolderSmokeTest() && RecentFilesSmokeTest() && RectangleSmokeTest() && EncodingSmokeTest() && SearchSmokeTest() && FileSmokeTest();
+            MacroSmokeTest() && RecentFilesSmokeTest() && GrepFolderSmokeTest() && RectangleSmokeTest() && EncodingSmokeTest() && SearchSmokeTest() && FileSmokeTest();
     }
 
 protected:
@@ -2100,6 +2169,15 @@ private:
         if (!view.EditRectangle({2, 2, 2, 3}, {QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("3")}, true) ||
             view.toPlainText() != QStringLiteral("abc\nx1\nz2\n 3"))
             return FailFileTest("rectangle paste extends through end of document", {});
+        Editor mixed;
+        mixed.SetEditorMetrics(12, 4);
+        mixed.SetGeneratedText(QStringLiteral("A\t桜ｶ🌸e\u0301"));
+        if (mixed.SelectRectangle({1, 1, 2, 5}) != QStringLiteral("\t") ||
+            mixed.SelectRectangle({1, 1, 5, 7}) != QStringLiteral("桜") ||
+            mixed.SelectRectangle({1, 1, 7, 8}) != QStringLiteral("ｶ") ||
+            mixed.SelectRectangle({1, 1, 8, 10}) != QStringLiteral("🌸") ||
+            mixed.SelectRectangle({1, 1, 10, 11}) != QStringLiteral("e\u0301"))
+            return FailFileTest("rectangle columns and complete character boundaries", {});
         Editor source;
         source.insertPlainText(QStringLiteral("int value = 1; // comment"));
         source.SetHighlight(true);
@@ -2290,6 +2368,7 @@ private:
 
     struct GrepResult {
         QString text;
+        QList<GrepHit> hits;
         qsizetype skipped = 0;
         bool canceled = false;
     };
@@ -2306,15 +2385,16 @@ private:
                 break;
             }
             const auto path = files.next();
-            if (const auto text = ReadGrepText(path))
-                result.text += GrepLines(*text, path, term);
+            Encoding encoding = Encoding::Utf8;
+            if (const auto text = ReadGrepText(path, &encoding))
+                result.text += GrepLines(*text, path, term, &result.hits, encoding);
             else
                 ++result.skipped;
         }
         return result;
     }
 
-    void AddGrepResultTab(const QString& folder, const QString& term, const GrepResult& result)
+    void AddGrepResultTab(const QString& folder, const QString& term, GrepResult result)
     {
         const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
         const auto status = result.canceled
@@ -2322,11 +2402,20 @@ private:
                         : QStringLiteral("Canceled. Partial results. Skipped files: %1"))
             : (japanese ? QStringLiteral("検索完了。スキップ: %1 件")
                         : QStringLiteral("Search finished. Skipped files: %1"));
-        const auto header = QStringLiteral("Grep: %1\n%2\n%3\n\n").arg(term, folder, status.arg(result.skipped));
+        const auto header = QStringLiteral("Grep: %1\n%2\n%3\n\n").arg(GrepDisplayLine(term), GrepDisplayLine(folder), status.arg(result.skipped));
         auto* view = new Editor;
         view->SetGeneratedText(header + (result.text.isEmpty()
             ? (japanese ? QStringLiteral("一致なし\n") : QStringLiteral("No match\n"))
             : result.text));
+        view->SetGrepNavigation([this, hits = std::move(result.hits)](int line) {
+            const auto index = line - 5;
+            if (index < 0 || index >= hits.size())
+                return false;
+            const auto& hit = hits.at(index);
+            if (OpenFile(hit.path, hit.encoding, false))
+                Current().GoToLine(hit.line);
+            return true;
+        });
         AddTab(view, QStringLiteral("Grep: %1").arg(term));
     }
 
@@ -2387,7 +2476,7 @@ private:
                 return progress.wasCanceled();
             });
         }
-        AddGrepResultTab(root, term.text(), result);
+        AddGrepResultTab(root, term.text(), std::move(result));
     }
 
     bool MacroSmokeTest()
@@ -2445,6 +2534,15 @@ private:
         if (tabs_->count() != before + 1 || !Current().toPlainText().contains("deep.txt:1: target") ||
             Current().Modified() || !tabs_->tabText(tabs_->currentIndex()).startsWith("Grep:"))
             return FailFileTest("Grep creates a new result tab", {});
+        auto& resultTab = Current();
+        const auto deepHit = std::find_if(deep.hits.cbegin(), deep.hits.cend(), [](const GrepHit& hit) {
+            return hit.path.endsWith(QStringLiteral("deep.txt"));
+        });
+        if (deepHit == deep.hits.cend() || !resultTab.ActivateGrepLine(5 + (deepHit - deep.hits.cbegin())) ||
+            !Current().Path().endsWith(QStringLiteral("deep.txt")) || Current().CurrentLine() != 1)
+            return FailFileTest("Grep result opens the source at its line", {});
+        CloseTab(tabs_->currentIndex());
+        tabs_->setCurrentWidget(&resultTab);
         CloseTab(tabs_->currentIndex());
         return true;
     }
@@ -2775,14 +2873,14 @@ private:
             OpenFile(path, encoding);
     }
 
-    bool OpenFile(const QString& path, Encoding encoding)
+    bool OpenFile(const QString& path, Encoding encoding, bool reopenWithEncoding = true)
     {
         for (int i = 0; i < tabs_->count(); ++i) {
             const auto& openPath = static_cast<Editor*>(tabs_->widget(i))->Path();
             if (!openPath.isEmpty() && QFileInfo(openPath) == QFileInfo(path)) {
                 tabs_->setCurrentIndex(i);
                 auto& current = Current();
-                if (current.DiskEncoding() != encoding) {
+                if (reopenWithEncoding && current.DiskEncoding() != encoding) {
                     if (&current == recordingEditor_)
                         StopMacro();
                     if (!ConfirmClose(current))
