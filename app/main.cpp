@@ -534,6 +534,29 @@ public:
 
     std::optional<Rectangle> DragRectangle() const { return mouseRectangle_; }
 
+#ifdef Q_OS_MAC
+    void ShowWritingTools(bool japanese)
+    {
+        auto cursor = textCursor();
+        if (!cursor.hasSelection()) {
+            cursor.movePosition(QTextCursor::StartOfBlock);
+            cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+        }
+        const auto text = cursor.selectedText().replace(QChar::ParagraphSeparator, u'\n');
+        if (text.trimmed().isEmpty()) {
+            QMessageBox::information(this, japanese ? QStringLiteral("文章作成ツール") : QStringLiteral("Writing Tools"),
+                japanese ? QStringLiteral("処理する文章を選択してください。")
+                         : QStringLiteral("Select the text you want to work on."));
+            return;
+        }
+        const auto edited = EditWithMacWritingTools(text, japanese);
+        if (edited && *edited != text) {
+            cursor.insertText(*edited);
+            setTextCursor(cursor);
+        }
+    }
+#endif
+
     void copy()
     {
         if (mouseRectangle_)
@@ -1132,10 +1155,23 @@ protected:
             menu.addSeparator();
             selectAllAction = menu.addAction(label("Select All", "すべて選択"));
         }
+#ifdef Q_OS_MAC
+        QAction* writingToolsAction = nullptr;
+        if (!rectangular && selected && HasMacWritingToolsAPI()) {
+            menu.addSeparator();
+            writingToolsAction = menu.addAction(label("Writing Tools…", "文章作成ツール…"));
+        }
+#endif
         event->accept();
         const auto* chosen = menu.exec(event->globalPos());
         if (!chosen)
             return;
+#ifdef Q_OS_MAC
+        if (chosen == writingToolsAction) {
+            ShowWritingTools(japanese);
+            return;
+        }
+#endif
         if (chosen == cutAction)
             cut();
         else if (chosen == copyAction)
@@ -1667,7 +1703,9 @@ public:
 #ifdef Q_OS_MAC
         if (HasMacWritingToolsAPI()) {
             edit->addSeparator();
-            Register("writingTools", edit->addAction(tr("Writing Tools…"), this, &Window::ShowWritingTools));
+            Register("writingTools", edit->addAction(tr("Writing Tools…"), this, [this] {
+                Current().ShowWritingTools(settings_.value("view/language", "ja") == QStringLiteral("ja"));
+            }));
         }
 #endif
         rectangleAction_ = edit->addAction(tr("Mouse Rectangle Selection"));
@@ -1904,6 +1942,8 @@ public:
                 return FailFileTest("macOS Edit menu", {});
             if (!TestMacWritingToolsPanel())
                 return FailFileTest("Writing Tools text panel", {});
+            if (HasMacWritingToolsAPI() && !WritingToolsContextMenuSmokeTest(japanese))
+                return FailFileTest("Writing Tools context action appears for selected text", {});
         }
 #endif
         if (!InterfaceSmokeTest())
@@ -1989,6 +2029,34 @@ protected:
 
 private:
 #ifdef Q_OS_MAC
+    bool WritingToolsContextMenuSmokeTest(bool japanese)
+    {
+        Editor editor;
+        editor.SetGeneratedText(QStringLiteral("選択した文章"));
+        editor.show();
+        const auto title = japanese ? QStringLiteral("文章作成ツール…") : QStringLiteral("Writing Tools…");
+        for (const bool selected : {false, true}) {
+            if (selected)
+                editor.selectAll();
+            bool menuOpened = false;
+            bool found = false;
+            QTimer::singleShot(0, &editor, [&] {
+                if (auto* menu = editor.findChild<QMenu*>()) {
+                    menuOpened = true;
+                    for (auto* action : menu->actions())
+                        found |= action->text() == title && action->isEnabled();
+                    menu->hide();
+                }
+            });
+            const auto point = editor.cursorRect().center();
+            QContextMenuEvent event(QContextMenuEvent::Mouse, point, editor.viewport()->mapToGlobal(point));
+            QApplication::sendEvent(editor.viewport(), &event);
+            if (!menuOpened || found != selected)
+                return false;
+        }
+        return editor.textCursor().selectedText() == QStringLiteral("選択した文章");
+    }
+
     bool MacShortcutSmokeTest()
     {
         // The smoke test may run without the app being foregrounded by macOS.
@@ -2242,28 +2310,6 @@ private:
         }
     }
 
-    void ShowWritingTools()
-    {
-        auto& editor = Current();
-        const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
-        auto cursor = editor.textCursor();
-        if (!cursor.hasSelection()) {
-            cursor.movePosition(QTextCursor::StartOfBlock);
-            cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
-        }
-        const auto text = cursor.selectedText().replace(QChar::ParagraphSeparator, u'\n');
-        if (text.trimmed().isEmpty()) {
-            QMessageBox::information(this, japanese ? QStringLiteral("文章作成ツール") : QStringLiteral("Writing Tools"),
-                japanese ? QStringLiteral("処理する文章を選択してください。")
-                         : QStringLiteral("Select the text you want to work on."));
-            return;
-        }
-        const auto edited = EditWithMacWritingTools(text, japanese);
-        if (edited && *edited != text) {
-            cursor.insertText(*edited);
-            editor.setTextCursor(cursor);
-        }
-    }
 #endif
 
     void UpdateMacroActions()
