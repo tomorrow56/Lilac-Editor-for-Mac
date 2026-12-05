@@ -602,6 +602,12 @@ public:
 
     std::optional<Rectangle> DragRectangle() const { return mouseRectangle_; }
 
+    void selectAll()
+    {
+        ClearMouseRectangle();
+        QPlainTextEdit::selectAll();
+    }
+
 #ifdef Q_OS_MAC
     void ShowWritingTools(bool japanese)
     {
@@ -1256,8 +1262,30 @@ protected:
         }
     }
 
+    bool event(QEvent* event) override
+    {
+        if (event->type() == QEvent::ShortcutOverride) {
+            const auto* key = static_cast<QKeyEvent*>(event);
+            if (key->matches(QKeySequence::Undo) || key->matches(QKeySequence::Redo)) {
+                event->accept();
+                return true;
+            }
+        }
+        return QPlainTextEdit::event(event);
+    }
+
     void keyPressEvent(QKeyEvent* event) override
     {
+        if (event->matches(QKeySequence::Undo)) {
+            UndoEdit();
+            event->accept();
+            return;
+        }
+        if (event->matches(QKeySequence::Redo)) {
+            RedoEdit();
+            event->accept();
+            return;
+        }
         if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) &&
             ActivateGrepLine(CurrentLine())) {
             event->accept();
@@ -1764,6 +1792,8 @@ public:
         Register("cut", edit->addAction(tr("Cu&t"), QKeySequence::Cut, this, [this] { Current().cut(); }));
         Register("copy", edit->addAction(tr("&Copy"), QKeySequence::Copy, this, [this] { Current().copy(); }));
         Register("paste", edit->addAction(tr("&Paste"), QKeySequence::Paste, this, [this] { Current().paste(); }));
+        Register("selectAll", edit->addAction(tr("Select All"), QKeySequence::SelectAll,
+                                               this, [this] { Current().selectAll(); }));
 #ifdef Q_OS_MAC
         edit->addSeparator();
         Register("emojiSymbols", edit->addAction(tr("Emoji && Symbols…"),
@@ -1953,10 +1983,6 @@ public:
         }
         if (!isActiveWindow() || QApplication::activeModalWidget() || !tabs_->currentWidget())
             return false;
-        if (matches(QKeySequence::SelectAll)) {
-            Current().selectAll();
-            return true;
-        }
         if (matches(QKeySequence::Quit)) {
             close();
             return true;
@@ -2258,6 +2284,17 @@ private:
         QT_WARNING_DISABLE_DEPRECATED
         QApplication::setActiveWindow(this);
         QT_WARNING_POP
+        for (const bool kana : {false, true}) {
+            if (!MacShortcutInputSmokeTest(kana))
+                return false;
+        }
+        recentFiles_.clear();
+        RefreshRecentMenu(settings_.value("view/language", "ja") == QStringLiteral("ja"));
+        return true;
+    }
+
+    bool MacShortcutInputSmokeTest(bool kana)
+    {
         bool findOpened = false;
         QTimer::singleShot(0, this, [&] {
             if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
@@ -2266,29 +2303,45 @@ private:
                 dialog->reject();
             }
         });
-        if (!TriggerMacShortcut(QKeyCombination(Qt::ControlModifier, Qt::Key_F)) || !findOpened)
-            return FailFileTest("kana shortcut opens Find", {});
+        if (!TestDispatchMacShortcut(Qt::Key_F, false, kana) || !findOpened)
+            return FailFileTest("Command+F opens Find", kana ? QStringLiteral("kana") : QStringLiteral("ASCII"));
 
-        NewTab();
+        const auto command = [kana](Qt::Key key, bool shifted = false) {
+            return TestDispatchMacShortcut(key, shifted, kana);
+        };
+        const int tabsBefore = tabs_->count();
+        if (!command(Qt::Key_N) || tabs_->count() != tabsBefore + 1)
+            return FailFileTest("Command+N opens a new tab", {});
         auto& editor = Current();
         const auto original = QStringLiteral("かな入力");
         editor.SetGeneratedText(original);
-        const auto command = [this](Qt::Key key, Qt::KeyboardModifiers extra = Qt::NoModifier) {
-            return TriggerMacShortcut(QKeyCombination(Qt::ControlModifier | extra, key));
-        };
         const bool editorShortcuts = command(Qt::Key_A) && command(Qt::Key_C) &&
             QApplication::clipboard()->text() == original && command(Qt::Key_X) &&
             editor.toPlainText().isEmpty() && command(Qt::Key_V) && editor.toPlainText() == original &&
             command(Qt::Key_Z) && editor.toPlainText().isEmpty() &&
-            command(Qt::Key_Z, Qt::ShiftModifier) && editor.toPlainText() == original;
+            command(Qt::Key_Z, true) && editor.toPlainText() == original;
         searchBox_->setText(QStringLiteral("検索欄"));
         searchBox_->setFocus();
         const bool searchShortcuts = command(Qt::Key_A) && command(Qt::Key_C) &&
             QApplication::clipboard()->text() == QStringLiteral("検索欄");
         searchBox_->clear();
-        editor.SetGeneratedText({});
-        CloseTab(tabs_->currentIndex());
-        return (editorShortcuts && searchShortcuts) || FailFileTest("kana editing shortcuts and focus", {});
+        QTemporaryDir directory;
+        const auto path = directory.filePath(QStringLiteral("shortcut.txt"));
+        QString error;
+        if (!directory.isValid() || !editor.Save(path, error))
+            return FailFileTest("save shortcut fixture", error);
+        editor.setFocus();
+        editor.moveCursor(QTextCursor::End);
+        editor.insertPlainText(QStringLiteral("!"));
+        QFile file(path);
+        const bool saveShortcut = command(Qt::Key_S) && !editor.Modified() &&
+            file.open(QIODevice::ReadOnly) && file.readAll() == (original + u'!').toUtf8();
+        if (!saveShortcut)
+            editor.SetGeneratedText({});
+        const bool closeShortcut = command(Qt::Key_W) && tabs_->count() == tabsBefore;
+        return (editorShortcuts && searchShortcuts && saveShortcut && closeShortcut) ||
+            FailFileTest("editing, search-field focus, save and close shortcuts",
+                         kana ? QStringLiteral("kana") : QStringLiteral("ASCII"));
     }
 #endif
 
@@ -2602,7 +2655,7 @@ private:
             {"Recently Opened Files","最近開いたファイル"},{"Change Save Encoding","保存文字コードを変更"},
             {"&Save","保存"},{"Save &As…","別名で保存…"},{"&Close Tab","タブを閉じる"},
             {"&Undo","元に戻す"},{"&Redo","やり直す"},{"Cu&t","切り取り"},{"&Copy","コピー"},
-            {"&Paste","貼り付け"},{"Mouse Rectangle Selection","マウスで矩形選択"},
+            {"&Paste","貼り付け"},{"Select All","すべて選択"},{"Mouse Rectangle Selection","マウスで矩形選択"},
             {"Rectangle by Line and Column…","矩形範囲を数値で指定…"},
             {"&Find…","検索…"},{"Find &Next","次を検索"},{"Find &Previous","前を検索"},
             {"&Replace…","置換…"},{"Return to Search Start","検索開始位置へ戻る"},{"Go to &Line…","指定行へジャンプ…"},{"&Grep…","Grep…"},
@@ -2728,11 +2781,9 @@ private:
                                     : QStringLiteral("This shortcut conflicts with %1.")
                                           .arg(commands_.at(other).action->text().remove(u'&'));
             }
-            for (const auto reserved : {QKeySequence::Quit, QKeySequence::SelectAll}) {
-                if (QKeySequence::keyBindings(reserved).contains(shortcut))
-                    return japanese ? QStringLiteral("このキーはアプリ共通操作に使用されています。")
-                                    : QStringLiteral("This shortcut is used by a standard app command.");
-            }
+            if (QKeySequence::keyBindings(QKeySequence::Quit).contains(shortcut))
+                return japanese ? QStringLiteral("このキーはアプリ共通操作に使用されています。")
+                                : QStringLiteral("This shortcut is used by a standard app command.");
         }
         return {};
     }

@@ -8,3 +8,4 @@
 std::unique_ptr<QAbstractNativeEventFilter> CreateMacFunctionKeyFilter(
     std::function<bool(int)> triggerSlot, std::function<bool(QKeyCombination)> triggerShortcut);
 bool TestMacFunctionKeyMapping();
+bool TestDispatchMacShortcut(Qt::Key key, bool shifted, bool kana);

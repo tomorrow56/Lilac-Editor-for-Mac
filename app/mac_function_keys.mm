@@ -1,4 +1,5 @@
 #include "mac_function_keys.hpp"
+#include <QAbstractEventDispatcher>
 #include <QByteArray>
 
 #import <AppKit/AppKit.h>
@@ -27,26 +28,13 @@ int FunctionSlot(NSEvent* event)
     return found == codes.end() ? 0 : static_cast<int>(found - codes.begin()) + 1;
 }
 
-bool ContainsKana(NSString* text)
+Qt::Key AsciiShortcutKey(UniChar character)
 {
-    for (NSUInteger i = 0; i < text.length; ++i) {
-        const auto symbol = [text characterAtIndex:i];
-        if ((symbol >= 0x3040 && symbol <= 0x30ff) || (symbol >= 0xff66 && symbol <= 0xff9f))
-            return true;
-    }
-    return false;
-}
-
-bool JapaneseInputSource()
-{
-    const auto source = TISCopyCurrentKeyboardInputSource();
-    if (!source)
-        return false;
-    const auto languages = static_cast<CFArrayRef>(TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages));
-    const bool japanese = languages && CFArrayContainsValue(languages, CFRangeMake(0, CFArrayGetCount(languages)),
-                                                           CFSTR("ja"));
-    CFRelease(source);
-    return japanese;
+    if (character < ' ' || character > '~')
+        return Qt::Key_unknown;
+    if (character >= 'a' && character <= 'z')
+        character -= 'a' - 'A';
+    return static_cast<Qt::Key>(character);
 }
 
 Qt::Key UsableAsciiKey(unsigned short code)
@@ -64,11 +52,7 @@ Qt::Key UsableAsciiKey(unsigned short code)
                        &deadKeyState, 1, &size, &character);
     }
     CFRelease(source);
-    if (size != 1 || character < ' ' || character > '~')
-        return Qt::Key_unknown;
-    if (character >= 'a' && character <= 'z')
-        character -= 'a' - 'A';
-    return static_cast<Qt::Key>(character);
+    return size == 1 ? AsciiShortcutKey(character) : Qt::Key_unknown;
 }
 
 class MacFunctionKeyFilter : public QAbstractNativeEventFilter {
@@ -86,14 +70,9 @@ public:
             return true;
         constexpr auto shortcutModifiers = NSEventModifierFlagCommand | NSEventModifierFlagControl;
         const auto flags = event.modifierFlags;
-        if (event.type != NSEventTypeKeyDown || !(flags & shortcutModifiers) ||
-            (!ContainsKana(event.characters) && !ContainsKana(event.charactersIgnoringModifiers) &&
-             !JapaneseInputSource()))
+        if (event.type != NSEventTypeKeyDown || !(flags & shortcutModifiers))
             return false;
 
-        const auto key = UsableAsciiKey(event.keyCode);
-        if (key == Qt::Key_unknown)
-            return false;
         Qt::KeyboardModifiers modifiers;
         if (flags & NSEventModifierFlagCommand)
             modifiers |= Qt::ControlModifier;
@@ -103,13 +82,28 @@ public:
             modifiers |= Qt::ShiftModifier;
         if (flags & NSEventModifierFlagOption)
             modifiers |= Qt::AltModifier;
-        return triggerShortcut_(QKeyCombination(modifiers, key));
+        // Use the layout's logical key first, and recover the Latin shortcut key during IME input.
+        NSString* characters = event.charactersIgnoringModifiers;
+        const auto logicalKey = characters.length == 1 ? AsciiShortcutKey([characters characterAtIndex:0])
+                                                       : Qt::Key_unknown;
+        if (logicalKey != Qt::Key_unknown && triggerShortcut_(QKeyCombination(modifiers, logicalKey)))
+            return true;
+        const auto fallbackKey = UsableAsciiKey(event.keyCode);
+        return fallbackKey != Qt::Key_unknown && fallbackKey != logicalKey &&
+            triggerShortcut_(QKeyCombination(modifiers, fallbackKey));
     }
 
 private:
     std::function<bool(int)> triggerSlot_;
     std::function<bool(QKeyCombination)> triggerShortcut_;
 };
+
+NSEvent* ShortcutEvent(unsigned short code, NSEventModifierFlags modifiers, NSString* characters)
+{
+    return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:modifiers
+        timestamp:0 windowNumber:0 context:nil characters:characters
+        charactersIgnoringModifiers:characters isARepeat:NO keyCode:code];
+}
 }
 
 std::unique_ptr<QAbstractNativeEventFilter> CreateMacFunctionKeyFilter(
@@ -120,11 +114,6 @@ std::unique_ptr<QAbstractNativeEventFilter> CreateMacFunctionKeyFilter(
 
 bool TestMacFunctionKeyMapping()
 {
-    const auto simulate = [](unsigned short code, NSEventModifierFlags modifiers, NSString* characters) {
-        return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:modifiers
-            timestamp:0 windowNumber:0 context:nil characters:characters
-            charactersIgnoringModifiers:characters isARepeat:NO keyCode:code];
-    };
     constexpr auto modifiers = NSEventModifierFlagControl | NSEventModifierFlagShift;
     int received = 0;
     QKeyCombination shortcut;
@@ -132,17 +121,34 @@ bool TestMacFunctionKeyMapping()
                                             [&](QKeyCombination key) { shortcut = key; return true; });
     const auto matchesShortcut = [&](unsigned short code, NSString* kana, NSEventModifierFlags flags,
                                      Qt::KeyboardModifiers expectedModifiers) {
-        return filter->nativeEventFilter("mac_generic_NSEvent", simulate(code, flags, kana), nullptr) &&
+        return filter->nativeEventFilter("mac_generic_NSEvent", ShortcutEvent(code, flags, kana), nullptr) &&
             shortcut == QKeyCombination(expectedModifiers, UsableAsciiKey(code));
     };
-    return filter->nativeEventFilter("mac_generic_NSEvent", simulate(kVK_ANSI_1, modifiers, @"ぬ"), nullptr)
+    return filter->nativeEventFilter("mac_generic_NSEvent", ShortcutEvent(kVK_ANSI_1, modifiers, @"ぬ"), nullptr)
         && received == 1
-        && filter->nativeEventFilter("mac_generic_NSEvent", simulate(kVK_ANSI_A, modifiers, @"ち"), nullptr)
+        && filter->nativeEventFilter("mac_generic_NSEvent", ShortcutEvent(kVK_ANSI_A, modifiers, @"ち"), nullptr)
         && received == 11
-        && !filter->nativeEventFilter("mac_generic_NSEvent", simulate(kVK_ANSI_1, NSEventModifierFlagShift, @"ぬ"), nullptr)
+        && !filter->nativeEventFilter("mac_generic_NSEvent", ShortcutEvent(kVK_ANSI_1, NSEventModifierFlagShift, @"ぬ"), nullptr)
         && matchesShortcut(kVK_ANSI_F, @"は", NSEventModifierFlagCommand, Qt::ControlModifier)
         && matchesShortcut(kVK_ANSI_S, @"と", NSEventModifierFlagCommand, Qt::ControlModifier)
         && matchesShortcut(kVK_ANSI_V, @"ひ", NSEventModifierFlagCommand, Qt::ControlModifier)
         && matchesShortcut(kVK_ANSI_Z, @"つ", NSEventModifierFlagCommand | NSEventModifierFlagShift,
                            Qt::ControlModifier | Qt::ShiftModifier);
+}
+
+bool TestDispatchMacShortcut(Qt::Key key, bool shifted, bool kana)
+{
+    constexpr std::array<unsigned short, 26> physicalKeys{
+        kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G,
+        kVK_ANSI_H, kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N,
+        kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R, kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U,
+        kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X, kVK_ANSI_Y, kVK_ANSI_Z
+    };
+    if (key < Qt::Key_A || key > Qt::Key_Z)
+        return false;
+    const auto code = physicalKeys.at(key - Qt::Key_A);
+    const auto flags = NSEventModifierFlagCommand | (shifted ? NSEventModifierFlagShift : 0);
+    const UniChar character = kana ? u'あ' : key + (shifted ? 0 : 'a' - 'A');
+    auto* event = ShortcutEvent(code, flags, [NSString stringWithCharacters:&character length:1]);
+    return QAbstractEventDispatcher::instance()->filterNativeEvent("mac_generic_NSEvent", event, nullptr);
 }
