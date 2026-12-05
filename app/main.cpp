@@ -5,10 +5,13 @@
 #ifdef Q_OS_MAC
 #include "mac_function_keys.hpp"
 #include "mac_writing_tools.hpp"
+
+bool SetMacApplicationIcon();
 #endif
 
 #include <QApplication>
 #include <QAction>
+#include <QBuffer>
 #include <QClipboard>
 #include <QHeaderView>
 #include <QListWidget>
@@ -34,7 +37,9 @@
 #include <QCloseEvent>
 #include <QColorDialog>
 #include <QContextMenuEvent>
+#include <QDesktopServices>
 #include <QMenu>
+#include <QMimeData>
 #include <QElapsedTimer>
 #include <QCheckBox>
 #include <QDialog>
@@ -54,22 +59,29 @@
 #include <QTemporaryDir>
 #include <QKeySequence>
 #include <QInputMethodEvent>
+#include <QImage>
 #include <QMainWindow>
 #include <QActionGroup>
 #include <QKeyEvent>
 #include <QKeySequenceEdit>
 #include <QComboBox>
 #include <QMouseEvent>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPainter>
 #include <QPaintEvent>
 #include <QResizeEvent>
 #include <QTextBlock>
 #include <QTextBoundaryFinder>
+#include <QTextBrowser>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QScopedValueRollback>
 #include <QTabWidget>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTimer>
@@ -1167,6 +1179,15 @@ protected:
         ResizeGutter();
     }
 
+    QMimeData* createMimeDataFromSelection() const override
+    {
+        auto* data = new QMimeData;
+        auto text = textCursor().selectedText();
+        text.replace(QChar::ParagraphSeparator, u'\n');
+        data->setText(text);
+        return data;
+    }
+
 private:
     QString SearchText() const
     {
@@ -1404,11 +1425,90 @@ private:
     std::unique_ptr<ExtensionHighlighter> extensionHighlighter_;
 };
 
+class MarkdownPreview : public QTextBrowser {
+public:
+    explicit MarkdownPreview(Editor& editor) : QTextBrowser(&editor), editor_(editor)
+    {
+        setObjectName(QStringLiteral("markdownPreview"));
+        setWindowFlag(Qt::Dialog);
+        setAttribute(Qt::WA_DeleteOnClose);
+        setAttribute(Qt::WA_QuitOnClose, false);
+        resize(740, 600);
+        setOpenLinks(false);
+        connect(this, &QTextBrowser::anchorClicked, this, [this](const QUrl& link) {
+            if (link.scheme() == QStringLiteral("https") || link.scheme() == QStringLiteral("http"))
+                QDesktopServices::openUrl(link);
+            else if (link.path().isEmpty() && link.hasFragment())
+                scrollToAnchor(link.fragment());
+        });
+        refresh_.setSingleShot(true);
+        refresh_.setInterval(180);
+        connect(&refresh_, &QTimer::timeout, this, &MarkdownPreview::Refresh);
+        connect(&editor_, &QPlainTextEdit::textChanged, this, [this] { refresh_.start(); });
+        connect(&editor_, &QWidget::windowTitleChanged, this, [this] { refresh_.start(); });
+        Refresh();
+    }
+
+protected:
+    QVariant loadResource(int type, const QUrl& name) override
+    {
+        if (type != QTextDocument::ImageResource)
+            return {};
+        const QUrl url = document()->baseUrl().resolved(name);
+        if (url.isLocalFile())
+            return QImage(url.toLocalFile());
+        if (url.scheme() != QStringLiteral("http") && url.scheme() != QStringLiteral("https"))
+            return {};
+        const auto existing = remoteImages_.constFind(url);
+        if (existing != remoteImages_.cend())
+            return existing->isNull() ? QVariant{} : QVariant(*existing);
+
+        remoteImages_.insert(url, QImage{});
+        QNetworkRequest request(url);
+        request.setTransferTimeout(15000);
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        auto* reply = network_.get(request);
+        constexpr qint64 maxImageBytes = 10 * 1024 * 1024;
+        reply->setReadBufferSize(maxImageBytes + 1);
+        connect(reply, &QNetworkReply::readyRead, this, [reply] {
+            if (reply->bytesAvailable() > maxImageBytes)
+                reply->abort();
+        });
+        connect(reply, &QNetworkReply::finished, this, [this, reply, url] {
+            if (reply->error() == QNetworkReply::NoError && reply->bytesAvailable() <= maxImageBytes) {
+                auto image = QImage::fromData(reply->readAll());
+                if (!image.isNull()) {
+                    remoteImages_[url] = std::move(image);
+                    refresh_.start();
+                }
+            }
+            reply->deleteLater();
+        });
+        return {};
+    }
+
+private:
+    void Refresh()
+    {
+        const int scrollPosition = verticalScrollBar()->value();
+        const QString base = editor_.Path().isEmpty() ? QString{} :
+            QFileInfo(editor_.Path()).absolutePath() + u'/';
+        document()->setBaseUrl(base.isEmpty() ? QUrl{} : QUrl::fromLocalFile(base));
+        document()->setMarkdown(editor_.toPlainText(), QTextDocument::MarkdownDialectGitHub);
+        verticalScrollBar()->setValue(scrollPosition);
+    }
+
+    Editor& editor_;
+    QTimer refresh_;
+    QHash<QUrl, QImage> remoteImages_;
+    QNetworkAccessManager network_;
+};
+
 class Window : public QMainWindow {
 public:
     explicit Window(bool persistRecent = true) : persistRecent_(persistRecent)
     {
-        setWindowTitle("Sakura Editor for Mac");
+        setWindowTitle("Lilac Editor");
         resize(900, 620);
         menuBar()->setNativeMenuBar(false);
         setCentralWidget(tabs_);
@@ -1434,6 +1534,16 @@ public:
             }
         )"));
         connect(tabs_, &QTabWidget::tabCloseRequested, this, &Window::CloseTab);
+        auto* tabBar = tabs_->tabBar();
+        tabBar->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(tabBar, &QWidget::customContextMenuRequested, this, [this, tabBar](const QPoint& point) {
+            auto* editor = static_cast<Editor*>(tabs_->widget(tabBar->tabAt(point)));
+            if (!editor)
+                return;
+            QMenu menu;
+            menu.addAction(markdownPreviewAction_->text(), editor, [this, editor] { ShowMarkdownPreview(*editor); });
+            menu.exec(tabBar->mapToGlobal(point));
+        });
         auto* file = menuBar()->addMenu(tr("&File"));
         Register("new", file->addAction(tr("&New Tab"), QKeySequence::New, this, [this] { NewTab(); }));
         Register("open", file->addAction(tr("&Open…"), QKeySequence::Open, this, [this] { ChooseFile(Encoding::Utf8); }));
@@ -1547,6 +1657,11 @@ public:
         syntaxAction_ = syntax;
         Register("syntax", syntax);
         Register("syntaxColors", view->addAction(tr("Syntax Colors…"), this, &Window::ConfigureSyntaxColors));
+        markdownPreviewAction_ = view->addAction(tr("Show Markdown Preview"), this, [this] {
+            if (tabs_->currentWidget())
+                ShowMarkdownPreview(Current());
+        });
+        Register("markdownPreview", markdownPreviewAction_);
         auto* toolbarVisible = view->addAction(tr("Show Toolbar"));
         toolbarVisible->setCheckable(true);
         toolbarVisible->setChecked(settings_.value("view/toolbar", true).toBool());
@@ -1607,6 +1722,8 @@ public:
 
     bool SmokeTest()
     {
+        if (!PlainTextClipboardSmokeTest())
+            return false;
 #ifdef Q_OS_MAC
         if (!TestMacFunctionKeyMapping())
             return FailFileTest("native mapping for Japanese kana key events", {});
@@ -1716,8 +1833,21 @@ public:
         if (second.Modified() || !second.toPlainText().isEmpty())
             return false;
         CloseTab(tabs_->currentIndex());
-        return &Current() == &first && first.toPlainText() == QStringLiteral("桜\nABC") &&
-            MacroSmokeTest() && RecentFilesSmokeTest() && GrepFolderSmokeTest() && RectangleSmokeTest() && EncodingSmokeTest() && SearchSmokeTest() && FileSmokeTest();
+        if (&Current() != &first || first.toPlainText() != QStringLiteral("桜\nABC") ||
+            !MacroSmokeTest() || !RecentFilesSmokeTest() || !GrepFolderSmokeTest() || !RectangleSmokeTest() ||
+            !EncodingSmokeTest() || !SearchSmokeTest() || !FileSmokeTest() || !MarkdownSmokeTest())
+            return false;
+        for (int index = tabs_->count() - 1; index >= 0; --index) {
+            if (tabs_->widget(index) != &first)
+                CloseTab(index);
+        }
+        if (tabs_->count() != 1 || tabs_->currentWidget() != &first)
+            return FailFileTest("one tab remains before testing application exit", QString::number(tabs_->count()));
+        first.SetGeneratedText({});
+        ShowMarkdownPreview(first);
+        CloseTab(tabs_->currentIndex());
+        return (tabs_->count() == 0 && !isVisible()) ||
+            FailFileTest("last tab closes the editor and its preview", QString::number(tabs_->count()));
     }
 
 protected:
@@ -1733,6 +1863,28 @@ protected:
     }
 
 private:
+    bool PlainTextClipboardSmokeTest()
+    {
+        Editor editor;
+        const auto markdown = QStringLiteral("# 見出し\n\n**本文**\u00a0🌸\n");
+        editor.SetGeneratedText(markdown);
+        editor.selectAll();
+        editor.copy();
+        const auto* clipboard = QApplication::clipboard()->mimeData();
+        if (!clipboard || clipboard->text() != markdown ||
+            clipboard->formats() != QStringList{QStringLiteral("text/plain")}) {
+            return FailFileTest("Markdown copies as plain text only",
+                                clipboard ? clipboard->formats().join(u',') : QString{});
+        }
+        editor.cut();
+        if (!editor.toPlainText().isEmpty() || QApplication::clipboard()->text() != markdown)
+            return FailFileTest("cut copies the original Markdown text", {});
+        editor.UndoEdit();
+        if (!editor.toPlainText().startsWith(QStringLiteral("# 見出し")))
+            return FailFileTest("undo restores the cut text", {});
+        return true;
+    }
+
     bool InterfaceSmokeTest()
     {
         for (const bool japanese : {true, false}) {
@@ -2046,7 +2198,8 @@ private:
             {"Syntax Highlighting","シンタックスハイライト"},{"Configure Function Keys…","ファンクションキー設定…"},
             {"Menu Language","メニュー言語"},{"Preferences…","設定…"},
             {"Writing Tools…","文章作成ツール…"},{"Emoji && Symbols…","絵文字と記号…"},
-            {"Syntax Colors…","構文の色設定…"},{"&Quit","終了"}
+            {"Syntax Colors…","構文の色設定…"},{"&Quit","終了"},
+            {"Show Markdown Preview","Markdownプレビューを表示"}
         };
         for (auto* action : menuBar()->actions()) {
             TranslateAction(action, labels, japanese);
@@ -3160,6 +3313,79 @@ private:
         return QFileInfo(path).size() == input.size() + 1;
     }
 
+    MarkdownPreview* ShowMarkdownPreview(Editor& editor)
+    {
+        auto* preview = static_cast<MarkdownPreview*>(
+            editor.findChild<QTextBrowser*>(QStringLiteral("markdownPreview"), Qt::FindDirectChildrenOnly));
+        if (!preview)
+            preview = new MarkdownPreview(editor);
+        preview->setWindowTitle(QStringLiteral("Markdown — %1").arg(tabs_->tabText(tabs_->indexOf(&editor))));
+        preview->show();
+        preview->raise();
+        preview->activateWindow();
+        return preview;
+    }
+
+    bool MarkdownSmokeTest()
+    {
+        QTemporaryDir fixture;
+        QImage icon(8, 8, QImage::Format_RGB32);
+        icon.fill(Qt::magenta);
+        QByteArray png;
+        QBuffer buffer(&png);
+        buffer.open(QIODevice::WriteOnly);
+        QTcpServer server;
+        if (!icon.save(&buffer, "PNG") || !server.listen(QHostAddress::LocalHost))
+            return FailFileTest("HTTP image fixture", server.errorString());
+        connect(&server, &QTcpServer::newConnection, &server, [&] {
+            auto* socket = server.nextPendingConnection();
+            connect(socket, &QTcpSocket::readyRead, socket, [socket, &png] {
+                if (!socket->peek(socket->bytesAvailable()).contains("\r\n\r\n"))
+                    return;
+                socket->readAll();
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nConnection: close\r\n"
+                              "Content-Length: " + QByteArray::number(png.size()) + "\r\n\r\n" + png);
+                socket->disconnectFromHost();
+            });
+        });
+        const QUrl remote(QStringLiteral("http://127.0.0.1:%1/icon.png").arg(server.serverPort()));
+        const auto path = fixture.filePath(QStringLiteral("preview.md"));
+        QFile file(path);
+        if (!fixture.isValid() || !icon.save(fixture.filePath(QStringLiteral("test image.png"))) ||
+            !file.open(QIODevice::WriteOnly) ||
+            file.write("# Preview\n\n| First | Second |\n| --- | --- |\n| A | B |\n\n"
+                       "- [x] Task\n\n~~done~~\n\n![Local image](test%20image.png)\n\n![Remote image](" +
+                       remote.toEncoded() + ")\n") <= 0)
+            return FailFileTest("Markdown fixture", file.errorString());
+        file.close();
+        if (!OpenFile(path, Encoding::Utf8))
+            return FailFileTest("Markdown source file", {});
+        auto& editor = Current();
+        markdownPreviewAction_->trigger();
+        auto* preview = ShowMarkdownPreview(editor);
+        const auto* document = preview->document();
+        const auto markup = document->toMarkdown();
+        const auto image = document->resource(QTextDocument::ImageResource,
+                                              QUrl(QStringLiteral("test%20image.png"))).value<QImage>();
+        QEventLoop waitForImage;
+        QTimer poll;
+        QImage remoteImage;
+        connect(&poll, &QTimer::timeout, &waitForImage, [&] {
+            remoteImage = document->resource(QTextDocument::ImageResource, remote).value<QImage>();
+            if (!remoteImage.isNull())
+                waitForImage.quit();
+        });
+        poll.start(20);
+        QTimer::singleShot(3000, &waitForImage, &QEventLoop::quit);
+        waitForImage.exec();
+        const bool rendered = !document->rootFrame()->childFrames().isEmpty() &&
+            markup.contains(QStringLiteral("[x] Task")) && markup.contains(QStringLiteral("~~done~~")) &&
+            image.size() == icon.size() && image.pixelColor(0, 0) == QColor(Qt::magenta) &&
+            remoteImage.size() == icon.size() && remoteImage.pixelColor(0, 0) == QColor(Qt::magenta);
+        CloseTab(tabs_->currentIndex());
+        return rendered || FailFileTest("GFM table, task list, strikethrough, relative and HTTP images", markup);
+    }
+
     void CloseTab(int index)
     {
         auto* view = static_cast<Editor*>(tabs_->widget(index));
@@ -3167,10 +3393,12 @@ private:
             return;
         if (view == recordingEditor_)
             StopMacro();
+        if (auto* preview = view->findChild<QTextBrowser*>(QStringLiteral("markdownPreview"), Qt::FindDirectChildrenOnly))
+            preview->close();
         tabs_->removeTab(index);
         view->deleteLater();
         if (!tabs_->count())
-            NewTab();
+            close();
     }
 
     void NewTab()
@@ -3446,6 +3674,7 @@ private:
     QAction* wrapAction_ = nullptr;
     QAction* rectangleAction_ = nullptr;
     QAction* syntaxAction_ = nullptr;
+    QAction* markdownPreviewAction_ = nullptr;
     QHash<QString, QAction*> languageActions_;
 #ifdef Q_OS_MAC
     std::unique_ptr<QMenuBar> nativeMenu_;
@@ -3464,8 +3693,15 @@ private:
 int main(int argc, char** argv)
 {
     QApplication app(argc, argv);
-    app.setApplicationName(QStringLiteral("Sakura Editor for Mac"));
+    app.setApplicationName(QStringLiteral("Lilac Editor"));
     const bool smokeTest = app.arguments().contains(QStringLiteral("--smoke-test"));
+#ifdef Q_OS_MAC
+    if (!SetMacApplicationIcon()) {
+        qWarning("Could not load the bundled macOS application icon");
+        if (smokeTest)
+            return 1;
+    }
+#endif
     Window window(!smokeTest);
 #ifdef Q_OS_MAC
     auto physicalKeys = CreateMacFunctionKeyFilter([&window](int slot) {
