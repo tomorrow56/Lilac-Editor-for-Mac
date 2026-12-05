@@ -47,6 +47,7 @@ bool SetMacApplicationIcon();
 #include <QProgressDialog>
 #include <QVBoxLayout>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -101,6 +102,11 @@ bool SetMacApplicationIcon();
 
 namespace {
 enum class Encoding { Utf8, Cp932 };
+
+QString EncodingLabel(Encoding encoding)
+{
+    return encoding == Encoding::Cp932 ? QStringLiteral("拡張Shift-JIS") : QStringLiteral("UTF-8");
+}
 
 std::optional<QByteArray> Transcode(QByteArrayView input, const char* from, const char* to)
 {
@@ -389,6 +395,8 @@ private:
 
 class Editor : public QPlainTextEdit {
 public:
+    using ConfirmEncodingLoss = std::function<bool()>;
+
     Editor()
     {
         setUndoRedoEnabled(false);
@@ -908,18 +916,24 @@ public:
         moveCursor(QTextCursor::Start);
     }
 
-    bool ChangeEncoding(Encoding encoding, QString& error)
+    bool ChangeEncoding(Encoding encoding, QString& error, const ConfirmEncodingLoss& confirm = {})
     {
+        error.clear();
         if (encoding != encoding_) {
-            if (encoding == Encoding::Cp932 && !Serialize(encoding, error))
-                return false;
+            std::optional<QString> replacement;
+            if (encoding == Encoding::Cp932) {
+                if (!Serialize(encoding, ending_, error, replacement, confirm))
+                    return false;
+            }
             encoding_ = encoding;
+            if (replacement)
+                ApplyEncodingReplacement(*replacement);
             document()->setModified(Modified());
         }
         return true;
     }
 
-    bool Load(const QString& path, QString& error, Encoding encoding = Encoding::Utf8)
+    bool Load(const QString& path, QString& error, std::optional<Encoding> requested = Encoding::Utf8)
     {
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly)) {
@@ -931,22 +945,26 @@ public:
             error = file.errorString();
             return false;
         }
+        auto encoding = requested.value_or(Encoding::Utf8);
         const bool bom = encoding == Encoding::Utf8 && bytes.startsWith("\xef\xbb\xbf");
-        QByteArray converted;
-        auto input = QByteArrayView(bytes).sliced(bom ? 3 : 0);
-        if (encoding == Encoding::Cp932) {
-            auto utf8 = Transcode(input, "CP932", "UTF-8");
-            if (!utf8) {
-                error = tr("This file contains an invalid CP932 byte sequence.");
-                return false;
-            }
-            converted = std::move(*utf8);
-            input = converted;
-        }
+        const auto input = QByteArrayView(bytes).sliced(bom ? 3 : 0);
         QStringDecoder decoder(QStringDecoder::Utf8,
                                QStringDecoder::Flag::Stateless | QStringDecoder::Flag::ConvertInitialBom);
-        QString text = decoder(input);
-        if (decoder.hasError() || text.contains(QChar::Null) ||
+        QString text;
+        if (encoding == Encoding::Utf8) {
+            text = decoder(input);
+            if (decoder.hasError() && !requested && !bom)
+                encoding = Encoding::Cp932;
+        }
+        if (encoding == Encoding::Cp932) {
+            const auto utf8 = Transcode(input, "CP932", "UTF-8");
+            if (!utf8) {
+                error = tr("This file contains an invalid Extended Shift-JIS byte sequence.");
+                return false;
+            }
+            text = QString::fromUtf8(*utf8);
+        }
+        if ((encoding == Encoding::Utf8 && decoder.hasError()) || text.contains(QChar::Null) ||
             text.contains(QChar::LineSeparator) || text.contains(QChar::ParagraphSeparator)) {
             error = tr("The file contains invalid or unsupported text.");
             return false;
@@ -992,8 +1010,19 @@ public:
         return true;
     }
 
-    bool Save(const QString& path, QString& error, std::optional<Encoding> requested = {})
+    bool Save(const QString& path, QString& error, std::optional<Encoding> requested = {},
+              const ConfirmEncodingLoss& confirm = {}, QByteArray ending = {})
     {
+        error.clear();
+        const auto encoding = requested.value_or(encoding_);
+        if (ending.isEmpty())
+            ending = ending_;
+        std::optional<QString> replacement;
+        const auto bytes = !model_.Modified() && !path_.isEmpty() && encoding == savedEncoding_ && ending == ending_
+            ? std::optional<QByteArray>(savedBytes_) : Serialize(encoding, ending, error, replacement, confirm);
+        if (!bytes)
+            return false;
+
         const QFileInfo destination(path);
         if (!path_.isEmpty() &&
             (path == path_ || (destination.exists() && destination == QFileInfo(path_)))) {
@@ -1005,12 +1034,6 @@ public:
             }
         }
 
-        const auto encoding = requested.value_or(encoding_);
-        const auto bytes = !model_.Modified() && !path_.isEmpty() && encoding == savedEncoding_
-            ? std::optional<QByteArray>(savedBytes_) : Serialize(encoding, error);
-        if (!bytes)
-            return false;
-
         QSaveFile file(path);
         if (!file.open(QIODevice::WriteOnly) || file.write(*bytes) != bytes->size() || !file.commit()) {
             error = file.errorString();
@@ -1019,7 +1042,10 @@ public:
         path_ = path;
         savedBytes_ = *bytes;
         encoding_ = savedEncoding_ = encoding;
+        ending_ = std::move(ending);
         bom_ = encoding == Encoding::Utf8 && bom_;
+        if (replacement)
+            ApplyEncodingReplacement(*replacement);
         model_.MarkSaved();
         document()->setModified(false);
         RefreshExtensionHighlight();
@@ -1195,7 +1221,50 @@ private:
         return QString::fromUtf16(text.data(), static_cast<qsizetype>(text.size()));
     }
 
-    std::optional<QByteArray> Serialize(Encoding encoding, QString& error) const
+    static std::optional<QByteArray> EncodeCp932(QByteArrayView bytes)
+    {
+        auto encoded = Transcode(bytes, "UTF-8", "CP932");
+        if (encoded && Transcode(*encoded, "CP932", "UTF-8") == bytes)
+            return encoded;
+        return std::nullopt;
+    }
+
+    static QString ReplaceUnencodableCp932(QStringView value)
+    {
+        QString result;
+        result.reserve(value.size());
+        QHash<uint, bool> representable;
+        for (qsizetype offset = 0; offset < value.size();) {
+            const auto first = value[offset];
+            const bool surrogatePair = first.isHighSurrogate() && offset + 1 < value.size() &&
+                value[offset + 1].isLowSurrogate();
+            const auto character = value.mid(offset, surrogatePair ? 2 : 1);
+            if (first.unicode() < 0x80 && first != u'\\' && first != u'~') {
+                result.append(character);
+            } else {
+                const uint codePoint = surrogatePair ? QChar::surrogateToUcs4(first, character[1]) : first.unicode();
+                if (!representable.contains(codePoint))
+                    representable.insert(codePoint, EncodeCp932(character.toUtf8()).has_value());
+                if (representable.value(codePoint))
+                    result.append(character);
+                else
+                    result.append(QStringLiteral("??"));
+            }
+            offset += character.size();
+        }
+        return result;
+    }
+
+    void ApplyEncodingReplacement(const QString& replacement)
+    {
+        ClearMouseRectangle();
+        QTextCursor cursor(document());
+        cursor.select(QTextCursor::Document);
+        cursor.insertText(replacement);
+    }
+
+    std::optional<QByteArray> Serialize(Encoding encoding, const QByteArray& ending, QString& error,
+                                        std::optional<QString>& replacement, const ConfirmEncodingLoss& confirm) const
     {
         const auto text = model_.Text();
         const auto value = QString::fromUtf16(text.data(), static_cast<qsizetype>(text.size()));
@@ -1204,22 +1273,33 @@ private:
             error = tr("Remove NUL or Unicode paragraph/line separators before saving.");
             return std::nullopt;
         }
-        auto bytes = value.toUtf8();
-        if (ending_ != "\n")
-            bytes.replace("\n", ending_);
-        const bool bom = encoding == Encoding::Utf8 && bom_;
+        const auto withLineEndings = [&ending](QStringView content) {
+            auto bytes = content.toUtf8();
+            if (ending != "\n")
+                bytes.replace("\n", ending);
+            return bytes;
+        };
+        auto bytes = withLineEndings(value);
         if (encoding == Encoding::Cp932) {
-            auto encoded = Transcode(bytes, "UTF-8", "CP932");
-            if (!encoded || Transcode(*encoded, "CP932", "UTF-8") != bytes) {
-                error = tr("Some characters cannot be saved losslessly as CP932. Choose UTF-8 to keep all characters.");
-                return std::nullopt;
+            if (auto encoded = EncodeCp932(bytes))
+                return encoded;
+            if (confirm) {
+                auto converted = ReplaceUnencodableCp932(value);
+                if (converted != value) {
+                    if (auto encoded = EncodeCp932(withLineEndings(converted))) {
+                        if (!confirm())
+                            return std::nullopt;
+                        replacement = std::move(converted);
+                        return encoded;
+                    }
+                }
             }
-            bytes = std::move(*encoded);
-        } else if (bom) {
-            bytes.prepend("\xef\xbb\xbf");
+            error = tr("Some characters cannot be saved losslessly as Extended Shift-JIS. Choose UTF-8 to keep all characters.");
+            return std::nullopt;
         }
+        if (bom_)
+            bytes.prepend("\xef\xbb\xbf");
         return bytes;
-
     }
 
     void ClearMouseRectangle()
@@ -1546,13 +1626,12 @@ public:
         });
         auto* file = menuBar()->addMenu(tr("&File"));
         Register("new", file->addAction(tr("&New Tab"), QKeySequence::New, this, [this] { NewTab(); }));
-        Register("open", file->addAction(tr("&Open…"), QKeySequence::Open, this, [this] { ChooseFile(Encoding::Utf8); }));
-        Register("openCp932", file->addAction(tr("Open as CP932…"), this, [this] { ChooseFile(Encoding::Cp932); }));
+        Register("open", file->addAction(tr("&Open…"), QKeySequence::Open, this, &Window::ChooseFile));
         BuildRecentMenu(file);
         auto* encoding = file->addMenu(tr("Change Save Encoding"));
         auto* formats = new QActionGroup(encoding);
         utf8EncodingAction_ = encoding->addAction(tr("UTF-8"), this, [this] { ChooseSaveEncoding(Encoding::Utf8); });
-        cp932EncodingAction_ = encoding->addAction(tr("CP932 (Windows-31J)"), this,
+        cp932EncodingAction_ = encoding->addAction(tr("Extended Shift-JIS"), this,
                                                    [this] { ChooseSaveEncoding(Encoding::Cp932); });
         for (auto* action : {utf8EncodingAction_, cp932EncodingAction_}) {
             action->setCheckable(true);
@@ -1561,8 +1640,6 @@ public:
         connect(tabs_, &QTabWidget::currentChanged, this, [this] { UpdateEncodingChecks(); });
         Register("save", file->addAction(tr("&Save"), QKeySequence::Save, this, [this] { Save(Current()); }));
         Register("saveAs", file->addAction(tr("Save &As…"), QKeySequence::SaveAs, this, [this] { Save(Current(), true); }));
-        Register("saveUtf8", file->addAction(tr("Save As UTF-8…"), this, [this] { Save(Current(), true, Encoding::Utf8); }));
-        Register("saveCp932", file->addAction(tr("Save As CP932…"), this, [this] { Save(Current(), true, Encoding::Cp932); }));
         file->addSeparator();
         Register("close", file->addAction(tr("&Close Tab"), QKeySequence::Close, this, [this] {
             CloseTab(tabs_->currentIndex());
@@ -1720,6 +1797,52 @@ public:
         return true;
     }
 
+#ifdef Q_OS_MAC
+    bool TriggerMacShortcut(QKeyCombination key)
+    {
+        if (QApplication::activePopupWidget())
+            return false;
+        const QKeySequence sequence(key);
+        const auto matches = [&sequence](QKeySequence::StandardKey standard) {
+            return QKeySequence::keyBindings(standard).contains(sequence);
+        };
+        auto* focus = QApplication::focusWidget();
+        if (qobject_cast<QLineEdit*>(focus) || qobject_cast<QTextEdit*>(focus)) {
+            for (const auto standard : {QKeySequence::Cut, QKeySequence::Copy, QKeySequence::Paste,
+                                        QKeySequence::Undo, QKeySequence::Redo, QKeySequence::SelectAll}) {
+                if (matches(standard)) {
+                    QKeyEvent event(QEvent::KeyPress, key.key(), key.keyboardModifiers());
+                    QApplication::sendEvent(focus, &event);
+                    return event.isAccepted();
+                }
+            }
+        }
+        if (!isActiveWindow() || QApplication::activeModalWidget() || !tabs_->currentWidget())
+            return false;
+        if (matches(QKeySequence::SelectAll)) {
+            Current().selectAll();
+            return true;
+        }
+        if (matches(QKeySequence::Quit)) {
+            close();
+            return true;
+        }
+        QAction* matched = nullptr;
+        for (const auto& command : commands_) {
+            if (!command.action->isEnabled() || !command.action->isVisible() ||
+                !command.action->shortcuts().contains(sequence))
+                continue;
+            if (matched)
+                return false;
+            matched = command.action;
+        }
+        if (!matched)
+            return false;
+        matched->trigger();
+        return true;
+    }
+#endif
+
     bool SmokeTest()
     {
         if (!PlainTextClipboardSmokeTest())
@@ -1727,6 +1850,8 @@ public:
 #ifdef Q_OS_MAC
         if (!TestMacFunctionKeyMapping())
             return FailFileTest("native mapping for Japanese kana key events", {});
+        if (!MacShortcutSmokeTest())
+            return false;
 #endif
         QList<QKeySequence> bindings(commands_.size());
         bindings[0] = AlternateFunctionKey(1);
@@ -1863,6 +1988,48 @@ protected:
     }
 
 private:
+#ifdef Q_OS_MAC
+    bool MacShortcutSmokeTest()
+    {
+        // The smoke test may run without the app being foregrounded by macOS.
+        QT_WARNING_PUSH
+        QT_WARNING_DISABLE_DEPRECATED
+        QApplication::setActiveWindow(this);
+        QT_WARNING_POP
+        bool findOpened = false;
+        QTimer::singleShot(0, this, [&] {
+            if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+                const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+                findOpened = dialog->windowTitle() == (japanese ? QStringLiteral("検索") : QStringLiteral("Find"));
+                dialog->reject();
+            }
+        });
+        if (!TriggerMacShortcut(QKeyCombination(Qt::ControlModifier, Qt::Key_F)) || !findOpened)
+            return FailFileTest("kana shortcut opens Find", {});
+
+        NewTab();
+        auto& editor = Current();
+        const auto original = QStringLiteral("かな入力");
+        editor.SetGeneratedText(original);
+        const auto command = [this](Qt::Key key, Qt::KeyboardModifiers extra = Qt::NoModifier) {
+            return TriggerMacShortcut(QKeyCombination(Qt::ControlModifier | extra, key));
+        };
+        const bool editorShortcuts = command(Qt::Key_A) && command(Qt::Key_C) &&
+            QApplication::clipboard()->text() == original && command(Qt::Key_X) &&
+            editor.toPlainText().isEmpty() && command(Qt::Key_V) && editor.toPlainText() == original &&
+            command(Qt::Key_Z) && editor.toPlainText().isEmpty() &&
+            command(Qt::Key_Z, Qt::ShiftModifier) && editor.toPlainText() == original;
+        searchBox_->setText(QStringLiteral("検索欄"));
+        searchBox_->setFocus();
+        const bool searchShortcuts = command(Qt::Key_A) && command(Qt::Key_C) &&
+            QApplication::clipboard()->text() == QStringLiteral("検索欄");
+        searchBox_->clear();
+        editor.SetGeneratedText({});
+        CloseTab(tabs_->currentIndex());
+        return (editorShortcuts && searchShortcuts) || FailFileTest("kana editing shortcuts and focus", {});
+    }
+#endif
+
     bool PlainTextClipboardSmokeTest()
     {
         Editor editor;
@@ -2184,10 +2351,9 @@ private:
             {"&File","ファイル"},{"&Edit","編集"},{"&Search","検索"},{"&View","表示"},{"&Macro","マクロ"},
             {"Start Recording","記録を開始"},{"Stop Recording","記録を停止"},
             {"Replay Recorded Edits","記録した編集を再生"},
-            {"&New Tab","新しいタブ"},{"&Open…","開く…"},{"Open as CP932…","CP932で開く…"},
+            {"&New Tab","新しいタブ"},{"&Open…","開く…"},
             {"Recently Opened Files","最近開いたファイル"},{"Change Save Encoding","保存文字コードを変更"},
-            {"&Save","保存"},{"Save &As…","別名で保存…"},{"Save As UTF-8…","UTF-8で別名保存…"},
-            {"Save As CP932…","CP932で別名保存…"},{"&Close Tab","タブを閉じる"},
+            {"&Save","保存"},{"Save &As…","別名で保存…"},{"&Close Tab","タブを閉じる"},
             {"&Undo","元に戻す"},{"&Redo","やり直す"},{"Cu&t","切り取り"},{"&Copy","コピー"},
             {"&Paste","貼り付け"},{"Mouse Rectangle Selection","マウスで矩形選択"},
             {"Rectangle by Line and Column…","矩形範囲を数値で指定…"},
@@ -2208,6 +2374,7 @@ private:
                     TranslateAction(item, labels, japanese);
             }
         }
+        cp932EncodingAction_->setText(japanese ? EncodingLabel(Encoding::Cp932) : tr("Extended Shift-JIS"));
         RefreshRecentMenu(japanese);
         if (searchBox_)
             searchBox_->setPlaceholderText(japanese ? QStringLiteral("検索文字列") : QStringLiteral("Search"));
@@ -2697,6 +2864,15 @@ private:
 
     bool SearchSmokeTest()
     {
+        const auto* bar = findChild<QToolBar*>(QStringLiteral("editorToolBar"));
+        const auto actions = bar->actions();
+        const auto find = std::find_if(commands_.cbegin(), commands_.cend(), [](const Command& command) {
+            return command.id == QStringLiteral("find");
+        });
+        const auto findIndex = actions.indexOf(find->action);
+        if (findIndex < 0 || findIndex + 2 >= actions.size() ||
+            actions.at(findIndex + 1)->icon().isNull() || actions.at(findIndex + 2)->icon().isNull())
+            return FailFileTest("search navigation icons on the toolbar", {});
         NewTab();
         auto& active = Current();
         active.SetGeneratedText(QStringLiteral("one\n二\none"));
@@ -2705,10 +2881,10 @@ private:
             !positionStatus_->text().contains(QStringLiteral("2")))
             return FailFileTest("logical line jump and status bar", QStringLiteral("%1:%2 %3").arg(active.CurrentLine()).arg(active.CurrentColumn()).arg(positionStatus_->text()));
         lastSearch_ = QStringLiteral("one");
-        RepeatSearch(false);
+        actions.at(findIndex + 1)->trigger();
         if (active.CurrentLine() != 3)
             return FailFileTest("repeat search forward", {});
-        RepeatSearch(true);
+        actions.at(findIndex + 2)->trigger();
         if (active.CurrentLine() != 1)
             return FailFileTest("repeat search backward", {});
         CloseTab(tabs_->currentIndex());
@@ -2770,7 +2946,7 @@ private:
         bar->setIconSize(QSize(16, 16));
         addToolBar(Qt::TopToolBarArea, bar);
         for (const auto id : {"new", "open", "save", "", "cut", "copy", "paste", "",
-                              "undo", "redo", "", "find", "replace", "grep"}) {
+                              "undo", "redo", "", "find", "findNext", "findPrevious", "replace", "grep"}) {
             if (!*id) {
                 bar->addSeparator();
                 continue;
@@ -2784,7 +2960,8 @@ private:
                     {"save", QStyle::SP_DialogSaveButton}, {"cut", QStyle::SP_TrashIcon},
                     {"copy", QStyle::SP_FileDialogDetailedView}, {"paste", QStyle::SP_DialogApplyButton},
                     {"undo", QStyle::SP_ArrowBack}, {"redo", QStyle::SP_ArrowForward},
-                    {"find", QStyle::SP_FileDialogContentsView}, {"replace", QStyle::SP_BrowserReload},
+                    {"find", QStyle::SP_FileDialogContentsView}, {"findNext", QStyle::SP_ArrowDown},
+                    {"findPrevious", QStyle::SP_ArrowUp}, {"replace", QStyle::SP_BrowserReload},
                     {"grep", QStyle::SP_DirIcon}
                 };
                 action->action->setIcon(style()->standardIcon(icons.value(QString::fromLatin1(id), QStyle::SP_FileIcon)));
@@ -2816,7 +2993,7 @@ private:
             return;
         auto& view = Current();
         const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
-        const auto encoding = view.FileEncoding() == Encoding::Utf8 ? QStringLiteral("UTF-8") : QStringLiteral("CP932");
+        const auto encoding = EncodingLabel(view.FileEncoding());
         positionStatus_->setText((japanese ? QStringLiteral("%1行 %2桁    %3    %4")
                                             : QStringLiteral("Line %1, Col %2    %3    %4"))
             .arg(view.CurrentLine()).arg(view.CurrentColumn()).arg(encoding, view.LineEnding()));
@@ -3220,7 +3397,99 @@ private:
         Editor reopened;
         if (!reopened.Load(path, error) || reopened.toPlainText() != edited)
             return FailFileTest("reopen converted UTF-8", error);
-        return true;
+
+        const auto unencodable = QStringLiteral("①🌸あ☃\n");
+        const auto replaced = QStringLiteral("①??あ??\n");
+        const auto cancel = [] { return false; };
+        const auto approve = [] { return true; };
+        Editor lossy;
+        lossy.SetGeneratedText(unencodable);
+        if (lossy.ChangeEncoding(Encoding::Cp932, error, cancel) || !error.isEmpty() ||
+            lossy.FileEncoding() != Encoding::Utf8 || lossy.toPlainText() != unencodable)
+            return FailFileTest("cancelling replacement leaves text and encoding intact", error);
+        if (!lossy.ChangeEncoding(Encoding::Cp932, error, approve) ||
+            lossy.FileEncoding() != Encoding::Cp932 || lossy.toPlainText() != replaced)
+            return FailFileTest("changing encoding replaces only unrepresentable characters", error);
+        lossy.UndoEdit();
+        if (lossy.toPlainText() != unencodable)
+            return FailFileTest("undo restores original characters", error);
+
+        const auto lossyPath = directory.filePath("replaced.txt");
+        if (lossy.Save(lossyPath, error, Encoding::Cp932, cancel) || QFileInfo::exists(lossyPath) ||
+            lossy.Save(directory.path(), error, Encoding::Cp932, approve) || lossy.toPlainText() != unencodable)
+            return FailFileTest("cancelled and failed saves preserve the text", error);
+        if (!lossy.Save(lossyPath, error, Encoding::Cp932, approve) || lossy.Modified() ||
+            lossy.toPlainText() != replaced || !reopened.Load(lossyPath, error, Encoding::Cp932) ||
+            reopened.toPlainText() != replaced)
+            return FailFileTest("approved save writes replacement text and updates the editor", error);
+
+        bool encodingPickerFound = false;
+        QString selectedPath;
+        const auto saveAsPath = directory.filePath("save-as.txt");
+        const auto lineEndingSource = directory.filePath("crlf.txt");
+        QFile crlfFile(lineEndingSource);
+        if (!crlfFile.open(QIODevice::WriteOnly) || crlfFile.write("one\r\ntwo\r\n") != 10)
+            return FailFileTest("CRLF fixture for Save As", crlfFile.errorString());
+        crlfFile.close();
+        Editor saveAsSource;
+        if (!saveAsSource.Load(lineEndingSource, error))
+            return FailFileTest("load CRLF fixture for Save As", error);
+        QTimer chooseEncoding;
+        connect(&chooseEncoding, &QTimer::timeout, this, [&] {
+            auto* dialog = findChild<QFileDialog*>();
+            if (!dialog || !dialog->isVisible())
+                return;
+            chooseEncoding.stop();
+            auto* formats = dialog->findChild<QComboBox*>(QStringLiteral("saveEncoding"));
+            auto* lineEndings = dialog->findChild<QComboBox*>(QStringLiteral("saveLineEnding"));
+            auto* fileName = dialog->findChild<QLineEdit*>(QStringLiteral("fileNameEdit"));
+            if (!formats || !fileName || formats->currentIndex() != 0 || formats->count() != 2 ||
+                !lineEndings || lineEndings->count() != 3 || lineEndings->currentText() != QStringLiteral("CRLF")) {
+                dialog->reject();
+                return;
+            }
+            encodingPickerFound = true;
+            formats->setCurrentIndex(1);
+            lineEndings->setCurrentText(QStringLiteral("CR"));
+            dialog->setDirectory(directory.path());
+            fileName->setFocus();
+            fileName->selectAll();
+            QInputMethodEvent input;
+            input.setCommitString(QFileInfo(saveAsPath).fileName());
+            QApplication::sendEvent(fileName, &input);
+            QTimer::singleShot(0, dialog, [dialog, &selectedPath] {
+                selectedPath = dialog->selectedFiles().value(0);
+                static_cast<QDialog*>(dialog)->accept();
+            });
+        });
+        QTimer dialogTimeout;
+        connect(&dialogTimeout, &QTimer::timeout, this, [] {
+            if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget()))
+                dialog->reject();
+        });
+        dialogTimeout.start(3000);
+        chooseEncoding.start(30);
+        if (!Save(saveAsSource, true) || !encodingPickerFound || QFileInfo(saveAsSource.Path()) != QFileInfo(saveAsPath) ||
+            saveAsSource.DiskEncoding() != Encoding::Cp932 || saveAsSource.LineEnding() != QStringLiteral("CR") ||
+            saveAsSource.toPlainText() != QStringLiteral("one\ntwo\n"))
+            return FailFileTest("Save As defaults to CRLF and switches to CR",
+                                QStringLiteral("picker=%1 selected=%2 saved=%3")
+                                    .arg(encodingPickerFound).arg(selectedPath, saveAsSource.Path()));
+        QFile savedAs(saveAsPath);
+        if (!savedAs.open(QIODevice::ReadOnly) || savedAs.readAll() != "one\rtwo\r")
+            return FailFileTest("Save As writes CR bytes", savedAs.errorString());
+        savedAs.close();
+        saveAsSource.moveCursor(QTextCursor::End);
+        saveAsSource.insertPlainText(QStringLiteral("three\n"));
+        if (!saveAsSource.Save(saveAsPath, error) || !savedAs.open(QIODevice::ReadOnly) ||
+            savedAs.readAll() != "one\rtwo\rthree\r")
+            return FailFileTest("subsequent save keeps the chosen line ending", error);
+        const auto lfPath = directory.filePath("lf.txt");
+        if (!saveAsSource.Save(lfPath, error, {}, {}, QByteArray("\n")))
+            return FailFileTest("changing only the line ending saves an unmodified document", error);
+        QFile lfFile(lfPath);
+        return (lfFile.open(QIODevice::ReadOnly) && lfFile.readAll() == "one\ntwo\nthree\n") ||
+            FailFileTest("Save As writes LF bytes instead of reusing the original CR bytes", lfFile.errorString());
     }
 
     bool FailFileTest(const char* step, const QString& error)
@@ -3479,7 +3748,7 @@ private:
                 continue;
             const auto& recent = recentFiles_.at(i);
             const QFileInfo info(recent.path);
-            const auto encoding = recent.encoding == Encoding::Cp932 ? QStringLiteral("CP932") : QStringLiteral("UTF-8");
+            const auto encoding = EncodingLabel(recent.encoding);
             auto title = QStringLiteral("%1  [%2]  —  %3").arg(info.fileName(), encoding, info.path());
             entry->setText(title.replace(u'&', QStringLiteral("&&")));
             entry->setToolTip(recent.path);
@@ -3539,9 +3808,11 @@ private:
         if (!plain.open(QIODevice::WriteOnly) || plain.write("test") != 4)
             return FailFileTest("recent UTF-8 file fixture", plain.errorString());
         plain.close();
-        if (!OpenFile(path, Encoding::Cp932) || !OpenFile(path2, Encoding::Utf8) ||
-            !OpenFile(path, Encoding::Cp932) || recentFiles_.size() != 2 ||
-            recentFiles_.front().path != path || !recentActions_[0]->text().contains(QStringLiteral("CP932")))
+        if (!OpenFile(path) || Current().DiskEncoding() != Encoding::Cp932 ||
+            Current().toPlainText() != QStringLiteral("桜") ||
+            !OpenFile(path2) || Current().DiskEncoding() != Encoding::Utf8 ||
+            !OpenFile(path) || recentFiles_.size() != 2 ||
+            recentFiles_.front().path != path || !recentActions_[0]->text().contains(EncodingLabel(Encoding::Cp932)))
             return FailFileTest("recent order, deduplication and encoding", {});
         CloseTab(tabs_->currentIndex());
         recentActions_[0]->trigger();
@@ -3552,21 +3823,21 @@ private:
         return recentFiles_.isEmpty() && !recentActions_[0]->isVisible() && recentEmpty_->isVisible();
     }
 
-    void ChooseFile(Encoding encoding)
+    void ChooseFile()
     {
         const auto path = QFileDialog::getOpenFileName(this, tr("Open Text File"));
         if (!path.isEmpty())
-            OpenFile(path, encoding);
+            OpenFile(path);
     }
 
-    bool OpenFile(const QString& path, Encoding encoding, bool reopenWithEncoding = true)
+    bool OpenFile(const QString& path, std::optional<Encoding> encoding = {}, bool reopenWithEncoding = true)
     {
         for (int i = 0; i < tabs_->count(); ++i) {
             const auto& openPath = static_cast<Editor*>(tabs_->widget(i))->Path();
             if (!openPath.isEmpty() && QFileInfo(openPath) == QFileInfo(path)) {
                 tabs_->setCurrentIndex(i);
                 auto& current = Current();
-                if (reopenWithEncoding && current.DiskEncoding() != encoding) {
+                if (reopenWithEncoding && encoding && current.DiskEncoding() != *encoding) {
                     if (&current == recordingEditor_)
                         StopMacro();
                     if (!ConfirmClose(current))
@@ -3588,29 +3859,70 @@ private:
             QMessageBox::warning(this, tr("Could Not Open File"), error);
             return false;
         }
+        const auto detectedEncoding = view->DiskEncoding();
         AddTab(view.release());
-        RememberRecentFile(path, encoding);
+        RememberRecentFile(path, detectedEncoding);
         return true;
     }
 
-    bool Save(Editor& view, bool choosePath = false, std::optional<Encoding> encoding = {})
+    bool Save(Editor& view, bool choosePath = false)
     {
         auto path = view.Path();
-        if (choosePath || path.isEmpty())
-            path = QFileDialog::getSaveFileName(this, tr("Save Text File"), path);
+        auto encoding = view.FileEncoding();
+        QByteArray ending;
+        if (choosePath || path.isEmpty()) {
+            const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+            QFileDialog dialog(this, japanese ? QStringLiteral("別名で保存") : tr("Save As"));
+            dialog.setOption(QFileDialog::DontUseNativeDialog);
+            dialog.setAcceptMode(QFileDialog::AcceptSave);
+            dialog.setFileMode(QFileDialog::AnyFile);
+            if (!path.isEmpty())
+                dialog.selectFile(path);
+            auto* formats = new QComboBox(&dialog);
+            formats->setObjectName(QStringLiteral("saveEncoding"));
+            formats->addItem(EncodingLabel(Encoding::Utf8));
+            formats->addItem(japanese ? EncodingLabel(Encoding::Cp932) : tr("Extended Shift-JIS"));
+            formats->setCurrentIndex(encoding == Encoding::Cp932 ? 1 : 0);
+            auto* label = new QLabel(japanese ? QStringLiteral("保存文字コード") : tr("Encoding"), &dialog);
+            label->setBuddy(formats);
+            auto* grid = qobject_cast<QGridLayout*>(dialog.layout());
+            const int row = grid->rowCount();
+            grid->addWidget(label, row, 0);
+            grid->addWidget(formats, row, 1, 1, grid->columnCount() - 1);
+            auto* lineEndings = new QComboBox(&dialog);
+            lineEndings->setObjectName(QStringLiteral("saveLineEnding"));
+            lineEndings->addItem(QStringLiteral("LF"), QByteArray("\n"));
+            lineEndings->addItem(QStringLiteral("CRLF"), QByteArray("\r\n"));
+            lineEndings->addItem(QStringLiteral("CR"), QByteArray("\r"));
+            lineEndings->setCurrentText(view.LineEnding());
+            auto* lineEndingLabel = new QLabel(japanese ? QStringLiteral("改行コード") : tr("Line Endings"), &dialog);
+            lineEndingLabel->setBuddy(lineEndings);
+            grid->addWidget(lineEndingLabel, row + 1, 0);
+            grid->addWidget(lineEndings, row + 1, 1, 1, grid->columnCount() - 1);
+            if (dialog.exec() != QDialog::Accepted)
+                return false;
+            path = dialog.selectedFiles().value(0);
+            encoding = formats->currentIndex() == 1 ? Encoding::Cp932 : Encoding::Utf8;
+            ending = lineEndings->currentData().toByteArray();
+        }
         if (path.isEmpty())
             return false;
+        const QFileInfo destination(path);
         for (int i = 0; i < tabs_->count(); ++i) {
             const auto* other = static_cast<Editor*>(tabs_->widget(i));
-            if (other != &view && !other->Path().isEmpty() &&
-                QFileInfo(other->Path()) == QFileInfo(path)) {
+            if (other == &view || other->Path().isEmpty())
+                continue;
+            const QFileInfo openFile(other->Path());
+            if (openFile.absoluteFilePath() == destination.absoluteFilePath() ||
+                (destination.exists() && openFile.exists() && openFile == destination)) {
                 QMessageBox::warning(this, tr("Could Not Save File"), tr("That file is open in another tab."));
                 return false;
             }
         }
         QString error;
-        if (!view.Save(path, error, encoding)) {
-            QMessageBox::warning(this, tr("Could Not Save File"), error);
+        if (!view.Save(path, error, encoding, [this] { return ConfirmEncodingReplacement(); }, ending)) {
+            if (!error.isEmpty())
+                QMessageBox::warning(this, tr("Could Not Save File"), error);
             return false;
         }
         view.setWindowTitle(path);
@@ -3632,15 +3944,23 @@ private:
     void ChooseSaveEncoding(Encoding encoding)
     {
         QString error;
-        if (!Current().ChangeEncoding(encoding, error)) {
+        if (!Current().ChangeEncoding(encoding, error, [this] { return ConfirmEncodingReplacement(); }) &&
+            !error.isEmpty()) {
             const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
             QMessageBox::warning(this, japanese ? QStringLiteral("文字コードを変更できません") :
-                                                  QStringLiteral("Could Not Change Encoding"),
-                                 japanese && encoding == Encoding::Cp932
-                                    ? QStringLiteral("編集中の内容に、CP932で保存できない文字が含まれています。")
-                                    : error);
+                                                  QStringLiteral("Could Not Change Encoding"), error);
         }
         UpdateEncodingChecks();
+    }
+
+    bool ConfirmEncodingReplacement()
+    {
+        const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+        return QMessageBox::warning(this,
+            japanese ? QStringLiteral("保存文字コードの確認") : tr("Confirm Encoding Conversion"),
+            japanese ? QStringLiteral("拡張Shift-JISで表せない文字があります。該当する文字を「??」に置き換えて続けますか？")
+                     : tr("Some characters cannot be represented in Extended Shift-JIS. Replace them with “??” and continue?"),
+            QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Ok;
     }
 
     bool ConfirmClose(Editor& view)
@@ -3704,9 +4024,9 @@ int main(int argc, char** argv)
 #endif
     Window window(!smokeTest);
 #ifdef Q_OS_MAC
-    auto physicalKeys = CreateMacFunctionKeyFilter([&window](int slot) {
-        return window.TriggerFunctionSlot(slot);
-    });
+    auto physicalKeys = CreateMacFunctionKeyFilter(
+        [&window](int slot) { return window.TriggerFunctionSlot(slot); },
+        [&window](QKeyCombination key) { return window.TriggerMacShortcut(key); });
     app.installNativeEventFilter(physicalKeys.get());
 #endif
     window.show();

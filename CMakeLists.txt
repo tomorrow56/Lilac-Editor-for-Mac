@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(LilacEditor VERSION 0.2.0 LANGUAGES CXX)
+project(LilacEditor VERSION 0.3.0 LANGUAGES CXX)
 
 add_library(sakura_core core/document.cpp core/edit_macro.cpp)
 target_include_directories(sakura_core PUBLIC core)
@@ -26,7 +26,7 @@ if(SAKURA_BUILD_GUI)
     enable_language(OBJCXX)
     target_sources(sakura_cross PRIVATE app/mac_app_icon.mm app/mac_function_keys.mm app/mac_writing_tools.mm)
     set_source_files_properties(app/mac_writing_tools.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(sakura_cross PRIVATE "-framework AppKit")
+    target_link_libraries(sakura_cross PRIVATE "-framework AppKit" "-framework Carbon")
     set_target_properties(sakura_cross PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
   endif()
   set_target_properties(sakura_cross PROPERTIES
