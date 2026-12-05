@@ -7,6 +7,8 @@
 #include "mac_writing_tools.hpp"
 
 bool SetMacApplicationIcon();
+void ShowMacAboutPanel(const QString& version);
+bool MacAboutMenuIsFirst(const QString& title);
 #endif
 
 #include <QApplication>
@@ -90,6 +92,7 @@ bool SetMacApplicationIcon();
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTimer>
+#include <QTranslator>
 
 #include <iconv.h>
 
@@ -105,6 +108,22 @@ bool SetMacApplicationIcon();
 #include <utility>
 
 namespace {
+#ifdef Q_OS_MAC
+class MacMenuTranslator : public QTranslator {
+public:
+    bool japanese = false;
+    bool isEmpty() const override { return false; }
+
+    QString translate(const char* context, const char* source, const char*, int) const override
+    {
+        if (japanese && QByteArrayView(source) == "About %1" &&
+            (QByteArrayView(context) == "QMenuBar" || QByteArrayView(context) == "MAC_APPLICATION_MENU"))
+            return QStringLiteral("%1について");
+        return {};
+    }
+};
+#endif
+
 class FileOpenApplication : public QApplication {
 public:
     FileOpenApplication(int& argc, char** argv) : QApplication(argc, argv)
@@ -1868,6 +1887,18 @@ public:
                 SetLanguage(code);
             });
         }
+        helpMenu_ = new QMenu(tr("&Help"), this);
+        auto* about = helpMenu_->addAction(tr("About Lilac Editor"), this, &Window::ShowAbout);
+        about->setMenuRole(QAction::AboutRole);
+        helpMenu_->addAction(tr("Check for Updates"), this, [] {
+            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/tomorrow56/Lilac-Editor-for-Mac/releases")));
+        })->setMenuRole(QAction::NoRole);
+#ifdef Q_OS_MAC
+        if (QApplication::platformName() == QStringLiteral("cocoa"))
+            QCoreApplication::installTranslator(&macMenuTranslator_);
+        else
+#endif
+            menuBar()->addMenu(helpMenu_);
         UpdateMenuLanguage(settings_.value("view/language", "ja") == QStringLiteral("ja"));
         ApplyFunctionKeys();
 #ifdef Q_OS_MAC
@@ -2006,7 +2037,8 @@ public:
 #ifdef Q_OS_MAC
         if (QApplication::platformName() == QStringLiteral("cocoa")) {
             if (!nativeMenu_ || !nativeMenu_->isNativeMenuBar() ||
-                nativeMenu_->actions().size() != menuBar()->actions().size())
+                nativeMenu_->actions().size() != menuBar()->actions().size() + 1 ||
+                menuBar()->actions().contains(helpMenu_->menuAction()))
                 return FailFileTest("both native and window menu bars", {});
             const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
             raise();
@@ -2015,6 +2047,10 @@ public:
             if (!HasNativeMenuItem(japanese ? QStringLiteral("編集") : QStringLiteral("Edit"),
                                    japanese ? QStringLiteral("絵文字と記号…") : QStringLiteral("Emoji & Symbols…")))
                 return FailFileTest("macOS Emoji & Symbols menu item", {});
+            if (!MacAboutMenuIsFirst(japanese ? QStringLiteral("Lilac Editorについて") : QStringLiteral("About Lilac Editor")) ||
+                !HasNativeMenuItem(japanese ? QStringLiteral("ヘルプ") : QStringLiteral("Help"),
+                                   japanese ? QStringLiteral("アップデートを確認") : QStringLiteral("Check for Updates")))
+                return FailFileTest("macOS About and update menu items", {});
             if (HasMacWritingToolsAPI() &&
                 !HasNativeMenuItem(japanese ? QStringLiteral("編集") : QStringLiteral("Edit"),
                                    japanese ? QStringLiteral("文章作成ツール…") : QStringLiteral("Writing Tools…")))
@@ -2133,6 +2169,20 @@ protected:
     }
 
 private:
+    void ShowAbout()
+    {
+#ifdef Q_OS_MAC
+        if (QApplication::platformName() == QStringLiteral("cocoa")) {
+            ShowMacAboutPanel(QCoreApplication::applicationVersion());
+            return;
+        }
+#endif
+        const bool japanese = settings_.value("view/language", "ja") == QStringLiteral("ja");
+        QMessageBox::about(this,
+            japanese ? QStringLiteral("Lilac Editorについて") : tr("About Lilac Editor"),
+            (japanese ? QStringLiteral("バージョン %1") : tr("Version %1")).arg(QCoreApplication::applicationVersion()));
+    }
+
     bool FileOpeningSmokeTest()
     {
         QTemporaryDir directory;
@@ -2426,6 +2476,8 @@ private:
                 mirror->setMenuRole(QAction::QuitRole);
             else if (original == QStringLiteral("Preferences…"))
                 mirror->setMenuRole(QAction::PreferencesRole);
+            else if (item->menuRole() == QAction::AboutRole)
+                mirror->setMenuRole(QAction::AboutRole);
             else
                 mirror->setMenuRole(QAction::NoRole);
             const auto sync = [item, mirror] {
@@ -2452,6 +2504,7 @@ private:
             if (const auto* source = action->menu())
                 MirrorMenu(source, nativeMenu_->addMenu(QString()));
         }
+        MirrorMenu(helpMenu_, nativeMenu_->addMenu(QString()));
     }
 
 #endif
@@ -2537,8 +2590,12 @@ private:
 
     void UpdateMenuLanguage(bool japanese)
     {
+#ifdef Q_OS_MAC
+        macMenuTranslator_.japanese = japanese;
+#endif
         static const QHash<QString, QString> labels{
             {"&File","ファイル"},{"&Edit","編集"},{"&Search","検索"},{"&View","表示"},{"&Macro","マクロ"},
+            {"&Help","ヘルプ"},{"About Lilac Editor","Lilac Editorについて"},{"Check for Updates","アップデートを確認"},
             {"Start Recording","記録を開始"},{"Stop Recording","記録を停止"},
             {"Replay Recorded Edits","記録した編集を再生"},
             {"&New Tab","新しいタブ"},{"&Open…","開く…"},
@@ -2564,6 +2621,9 @@ private:
                     TranslateAction(item, labels, japanese);
             }
         }
+        TranslateAction(helpMenu_->menuAction(), labels, japanese);
+        for (auto* item : helpMenu_->actions())
+            TranslateAction(item, labels, japanese);
         cp932EncodingAction_->setText(japanese ? EncodingLabel(Encoding::Cp932) : tr("Extended Shift-JIS"));
         RefreshRecentMenu(japanese);
         if (searchBox_)
@@ -4187,8 +4247,10 @@ private:
     QAction* markdownPreviewAction_ = nullptr;
     QHash<QString, QAction*> languageActions_;
 #ifdef Q_OS_MAC
+    MacMenuTranslator macMenuTranslator_;
     std::unique_ptr<QMenuBar> nativeMenu_;
 #endif
+    QMenu* helpMenu_ = nullptr;
     QLabel* positionStatus_ = nullptr;
     QLineEdit* searchBox_ = nullptr;
     QString lastSearch_;
@@ -4205,6 +4267,7 @@ int main(int argc, char** argv)
 {
     FileOpenApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Lilac Editor"));
+    app.setApplicationVersion(QStringLiteral(LILAC_EDITOR_VERSION));
     QCommandLineParser arguments;
     arguments.addHelpOption();
     arguments.addOption(QCommandLineOption(QStringLiteral("smoke-test")));
