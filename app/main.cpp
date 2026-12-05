@@ -13,6 +13,7 @@ bool SetMacApplicationIcon();
 #include <QAction>
 #include <QBuffer>
 #include <QClipboard>
+#include <QCommandLineParser>
 #include <QHeaderView>
 #include <QListWidget>
 #include <QTableWidget>
@@ -44,6 +45,7 @@ bool SetMacApplicationIcon();
 #include <QCheckBox>
 #include <QDialog>
 #include <QDirIterator>
+#include <QDragEnterEvent>
 #include <QProgressDialog>
 #include <QVBoxLayout>
 #include <QFormLayout>
@@ -55,6 +57,7 @@ bool SetMacApplicationIcon();
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFileOpenEvent>
 #include <QSaveFile>
 #include <QStringDecoder>
 #include <QTemporaryDir>
@@ -79,6 +82,7 @@ bool SetMacApplicationIcon();
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QScopedValueRollback>
 #include <QTabWidget>
 #include <QTcpServer>
@@ -101,6 +105,51 @@ bool SetMacApplicationIcon();
 #include <utility>
 
 namespace {
+class FileOpenApplication : public QApplication {
+public:
+    FileOpenApplication(int& argc, char** argv) : QApplication(argc, argv)
+    {
+        openTimer_.setSingleShot(true);
+        connect(&openTimer_, &QTimer::timeout, this, [this] {
+            if (activeModalWidget()) {
+                openTimer_.start(100);
+                return;
+            }
+            openFiles_(std::exchange(pendingFiles_, {}));
+        });
+    }
+
+    void OpenFilesWith(std::function<void(const QStringList&)> handler)
+    {
+        openFiles_ = std::move(handler);
+        ScheduleOpen();
+    }
+
+protected:
+    bool event(QEvent* event) override
+    {
+        if (event->type() != QEvent::FileOpen)
+            return QApplication::event(event);
+        const auto* request = static_cast<QFileOpenEvent*>(event);
+        if (!request->file().isEmpty() && (request->url().isEmpty() || request->url().isLocalFile())) {
+            pendingFiles_.append(request->file());
+            ScheduleOpen();
+        }
+        return true;
+    }
+
+private:
+    void ScheduleOpen()
+    {
+        if (openFiles_ && !pendingFiles_.isEmpty() && !openTimer_.isActive())
+            openTimer_.start(0);
+    }
+
+    QStringList pendingFiles_;
+    std::function<void(const QStringList&)> openFiles_;
+    QTimer openTimer_;
+};
+
 enum class Encoding { Utf8, Cp932 };
 
 QString EncodingLabel(Encoding encoding)
@@ -1633,6 +1682,10 @@ public:
         tabs_->setDocumentMode(true);
         tabs_->tabBar()->setElideMode(Qt::ElideMiddle);
         tabs_->tabBar()->setExpanding(false);
+        tabs_->setAcceptDrops(true);
+        tabs_->installEventFilter(this);
+        tabs_->tabBar()->setAcceptDrops(true);
+        tabs_->tabBar()->installEventFilter(this);
         tabs_->setStyleSheet(QStringLiteral(R"(
             QTabWidget::pane { border: 0; border-top: 1px solid palette(mid); }
             QTabBar::tab {
@@ -1822,6 +1875,18 @@ public:
             CreateMacMenuBar();
 #endif
         NewTab();
+        startupTab_ = &Current();
+        connect(startupTab_, &Editor::textChanged, this, [this] { startupTab_.clear(); });
+    }
+
+    void OpenFiles(const QStringList& paths)
+    {
+        const QPointer<Editor> blank = tabs_->count() == 1 && startupTab_ && !startupTab_->Modified()
+            && startupTab_->Path().isEmpty() ? startupTab_ : nullptr;
+        for (const auto& path : paths)
+            OpenFile(QFileInfo(path).absoluteFilePath());
+        if (blank && tabs_->count() > 1)
+            CloseTab(tabs_->indexOf(blank));
     }
 
     bool TriggerFunctionSlot(int slot)
@@ -1881,8 +1946,22 @@ public:
     }
 #endif
 
-    bool SmokeTest()
+    bool SmokeTest(const QStringList& startupPaths)
     {
+        if (!startupPaths.isEmpty()) {
+            if (tabs_->count() != startupPaths.size())
+                return FailFileTest("files passed as command-line arguments replace the initial blank tab", {});
+            for (int i = 0; i < tabs_->count(); ++i) {
+                const auto* editor = static_cast<Editor*>(tabs_->widget(i));
+                if (QFileInfo(editor->Path()) != QFileInfo(startupPaths.at(i)))
+                    return FailFileTest("command-line file opens in order", editor->Path());
+            }
+            NewTab();
+            for (qsizetype i = 0; i < startupPaths.size(); ++i)
+                CloseTab(0);
+            recentFiles_.clear();
+            RefreshRecentMenu(settings_.value("view/language", "ja") == QStringLiteral("ja"));
+        }
         if (!PlainTextClipboardSmokeTest())
             return false;
 #ifdef Q_OS_MAC
@@ -2000,7 +2079,8 @@ public:
         CloseTab(tabs_->currentIndex());
         if (&Current() != &first || first.toPlainText() != QStringLiteral("桜\nABC") ||
             !MacroSmokeTest() || !RecentFilesSmokeTest() || !GrepFolderSmokeTest() || !RectangleSmokeTest() ||
-            !EncodingSmokeTest() || !SearchSmokeTest() || !FileSmokeTest() || !MarkdownSmokeTest())
+            !EncodingSmokeTest() || !SearchSmokeTest() || !FileSmokeTest() || !MarkdownSmokeTest() ||
+            !FileOpeningSmokeTest())
             return false;
         for (int index = tabs_->count() - 1; index >= 0; --index) {
             if (tabs_->widget(index) != &first)
@@ -2016,6 +2096,31 @@ public:
     }
 
 protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if ((watched != tabs_ && watched != tabs_->tabBar()) ||
+            (event->type() != QEvent::DragEnter && event->type() != QEvent::DragMove && event->type() != QEvent::Drop))
+            return QMainWindow::eventFilter(watched, event);
+
+        auto* drop = static_cast<QDropEvent*>(event);
+        const auto strip = tabs_->tabBar()->geometry();
+        const int y = drop->position().toPoint().y();
+        if (watched == tabs_ && (y < strip.top() || y > strip.bottom()))
+            return false;
+
+        QStringList paths;
+        for (const auto& url : drop->mimeData()->urls()) {
+            if (url.isLocalFile() && QFileInfo(url.toLocalFile()).isFile())
+                paths.append(url.toLocalFile());
+        }
+        if (paths.isEmpty())
+            return false;
+        drop->acceptProposedAction();
+        if (event->type() == QEvent::Drop)
+            OpenFiles(paths);
+        return true;
+    }
+
     void closeEvent(QCloseEvent* event) override
     {
         for (int i = 0; i < tabs_->count(); ++i) {
@@ -2028,6 +2133,45 @@ protected:
     }
 
 private:
+    bool FileOpeningSmokeTest()
+    {
+        QTemporaryDir directory;
+        const auto finderPath = directory.filePath(QStringLiteral("Finder の文書.md"));
+        const auto dropPath = directory.filePath(QStringLiteral("ドロップ.txt"));
+        const auto write = [](const QString& path, const QByteArray& contents) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+        };
+        if (!directory.isValid() || !write(finderPath, QByteArray("# Finder")) || !write(dropPath, QByteArray("\x8d\xf7")))
+            return FailFileTest("file open fixtures", {});
+
+        const int before = tabs_->count();
+        QFileOpenEvent finderEvent(QUrl::fromLocalFile(finderPath));
+        QApplication::sendEvent(qApp, &finderEvent);
+        QApplication::processEvents();
+        if (tabs_->count() != before + 1 || Current().Path() != finderPath ||
+            Current().toPlainText() != QStringLiteral("# Finder"))
+            return FailFileTest("macOS file-open event", {});
+
+        QMimeData files;
+        files.setUrls({QUrl::fromLocalFile(finderPath), QUrl::fromLocalFile(directory.path()),
+                       QUrl::fromLocalFile(dropPath)});
+        auto* tabBar = tabs_->tabBar();
+        const auto point = tabBar->tabRect(tabs_->currentIndex()).center();
+        QDragEnterEvent enter(point, Qt::CopyAction, &files, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(tabBar, &enter);
+        QDropEvent drop(point, Qt::CopyAction, &files, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(tabBar, &drop);
+        if (!enter.isAccepted() || !drop.isAccepted() || tabs_->count() != before + 2 ||
+            Current().Path() != dropPath || Current().toPlainText() != QStringLiteral("桜") ||
+            Current().DiskEncoding() != Encoding::Cp932)
+            return FailFileTest("tab drop opens files once and detects their encoding", {});
+        CloseTab(tabs_->currentIndex());
+        OpenFiles({finderPath});
+        CloseTab(tabs_->currentIndex());
+        return true;
+    }
+
 #ifdef Q_OS_MAC
     bool WritingToolsContextMenuSmokeTest(bool japanese)
     {
@@ -4052,15 +4196,21 @@ private:
     bool searchRegex_ = false;
     bool searchWrap_ = true;
     QTabWidget* tabs_ = new QTabWidget;
+    QPointer<Editor> startupTab_;
     int nextTab_ = 1;
 };
 } // namespace
 
 int main(int argc, char** argv)
 {
-    QApplication app(argc, argv);
+    FileOpenApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Lilac Editor"));
-    const bool smokeTest = app.arguments().contains(QStringLiteral("--smoke-test"));
+    QCommandLineParser arguments;
+    arguments.addHelpOption();
+    arguments.addOption(QCommandLineOption(QStringLiteral("smoke-test")));
+    arguments.addPositionalArgument(QStringLiteral("file"), QStringLiteral("Text files to open."), QStringLiteral("[file...]"));
+    arguments.process(app);
+    const bool smokeTest = arguments.isSet(QStringLiteral("smoke-test"));
 #ifdef Q_OS_MAC
     if (!SetMacApplicationIcon()) {
         qWarning("Could not load the bundled macOS application icon");
@@ -4076,9 +4226,12 @@ int main(int argc, char** argv)
     app.installNativeEventFilter(physicalKeys.get());
 #endif
     window.show();
+    app.OpenFilesWith([&window](const QStringList& paths) { window.OpenFiles(paths); });
+    const auto paths = arguments.positionalArguments();
+    window.OpenFiles(paths);
     if (smokeTest) {
         QTimer::singleShot(0, &window, [&] {
-            const bool passed = window.SmokeTest();
+            const bool passed = window.SmokeTest(paths);
             qInfo(passed ? "GUI smoke test passed" : "GUI smoke test failed");
             app.exit(passed ? 0 : 1);
         });
